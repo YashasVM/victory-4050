@@ -152,7 +152,7 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
         .iter()
         .enumerate()
         .filter_map(|(i, d)| match *d {
-            Does::Placed { dst, src, len } => Some((i, (dst, dst + len), src)),
+            Does::Placed { dst, src, len, .. } => Some((i, (dst, dst + len), src)),
             _ => None,
         })
         .collect();
@@ -203,24 +203,26 @@ const PLACED_READER: &str = "a step other than a fill done on the card reads wha
 /// Whether a step reads the destination of a copy at its place whose source or destination
 /// flights may write: title memory does not hold that copy's bytes until they have landed
 /// (`place::Placed`), so a texture, expanded vertices, a buffer copy or a fill that reads them
-/// there reads what was there before. Without [`read_behind_placed`] the fills behind the copy
-/// had the submission refused, and it waited; with them out of the way nothing did.
+/// there reads what was there before. Only steps left on the CPU have this dependency.
 /// Seen as one character's skin drawn as coloured noise for some seconds in the opening (runs
 /// d1 and rel2b of 2026-11-27, not in v5q and v6q with the same switches).
-fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
+fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)], chosen: &[(usize, u32)]) -> bool {
     does.iter().enumerate().any(|(p, d)| {
-        let Does::Placed { dst, src, len } = *d else {
+        let Does::Placed { dst, src, len, .. } = *d else {
             return false;
         };
         if !touches(written, src, src + len) && !touches(written, dst, dst + len) {
             return false;
         }
         let to = (dst, dst + len);
-        does.iter().enumerate().any(|(i, r)| match *r {
-            Does::Read { from, to: end, .. } => meet((from, end), to),
-            Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
-            Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
-            _ => false,
+        does.iter().enumerate().any(|(i, r)| {
+            let reads = match *r {
+                Does::Read { from, to: end, .. } => meet((from, end), to),
+                Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
+                Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
+                _ => false,
+            };
+            reads && chosen.binary_search_by_key(&i, |&(step, _)| step).is_err()
         })
     })
 }
@@ -341,7 +343,7 @@ enum Does {
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    Placed { dst: usize, src: usize, len: usize, waits_for_source: bool },
     /// Anything, anywhere.
     Run,
 }
@@ -405,6 +407,7 @@ fn plan_with(
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
+            Does::Placed { waits_for_source: true, .. } => return Err("a copy at its place reads its source on the CPU"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
@@ -454,7 +457,7 @@ fn plan_with(
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
     for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
+        if let Does::Placed { dst, src, len, .. } = *d
             && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
@@ -648,7 +651,12 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     to: *at + *len,
                 },
                 Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => Does::Placed {
+                    dst: p.dst,
+                    src: p.src,
+                    len: p.len,
+                    waits_for_source: matches!(p.waits(written), place::Waits::Yes),
+                },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
@@ -950,17 +958,19 @@ impl Host {
         let (mut does, steps) = does_of(written, runs);
         let serve = placed_fills();
         let by_source = !serve && placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
-            return Err(PLACED_READER);
-        }
         let mut served = Vec::new();
         let chosen = plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served)?;
         if chosen.is_empty() && served.is_empty() {
             return Ok(None);
         }
-        // The fills given a copy at its place's bytes: the slot, and where in
-        // that copy's host copy on the card they are. Checked before anything
-        // is recorded or written.
+        // Both chosen and served fills avoid reading title memory on the CPU.
+        let mut off_cpu = chosen.clone();
+        off_cpu.extend(served.iter().map(|&(i, _)| (i, 0)));
+        off_cpu.sort_unstable_by_key(|&(i, _)| i);
+        if placed_read_on_cpu(&does, written, &off_cpu) {
+            return Err(PLACED_READER);
+        }
+        // Check the slot and offset for served fills before recording or writing.
         let shown = show_placed(written, runs, &does, &steps, &served)?;
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
@@ -1018,6 +1028,9 @@ impl Host {
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
+                    if !to.writes_back() {
+                        return Err("the destination's host copy does not write back to title memory");
+                    }
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
@@ -1255,6 +1268,10 @@ mod tests {
         plan_with(does, stage, by_order, false, behind, &mut Vec::new())
     }
 
+    fn placed(dst: usize, src: usize, len: usize) -> Does {
+        Does::Placed { dst, src, len, waits_for_source: false }
+    }
+
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
         plan(does, 2, true, &mut None).unwrap()
@@ -1325,7 +1342,7 @@ mod tests {
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = placed(2000, 3000, 64);
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
@@ -1356,30 +1373,30 @@ mod tests {
     /// behind the copy that touches its bytes refuses as before.
     #[test]
     fn fills_behind_a_copy_at_its_place_are_shown_its_bytes() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placement = placed(2000, 3000, 64);
         // Inside it, at its ends, and twice.
-        assert_eq!(serving(&[placed, fill(2032, 32, true)]), Ok((vec![], vec![(1, 0)])));
-        assert_eq!(serving(&[placed, fill(2000, 64, true), fill(2000, 8, true)]), Ok((vec![], vec![(1, 0), (2, 0)])));
+        assert_eq!(serving(&[placement, fill(2032, 32, true)]), Ok((vec![], vec![(1, 0)])));
+        assert_eq!(serving(&[placement, fill(2000, 64, true), fill(2000, 8, true)]), Ok((vec![], vec![(1, 0), (2, 0)])));
         // Beside it, the others are still done in front; ahead of it, it
         // reads what was there before.
-        assert_eq!(serving(&[placed, fill(2000, 8, true), fill(5000, 8, true)]), Ok((vec![(2, 0)], vec![(1, 0)])));
-        assert_eq!(serving(&[fill(2000, 8, true), placed]), Ok((vec![(0, 0)], vec![])));
+        assert_eq!(serving(&[placement, fill(2000, 8, true), fill(5000, 8, true)]), Ok((vec![(2, 0)], vec![(1, 0)])));
+        assert_eq!(serving(&[fill(2000, 8, true), placement]), Ok((vec![(0, 0)], vec![])));
         // Without the switch, refused as before.
-        assert_eq!(plan(&[placed, fill(2032, 32, true)], 2, true, &mut None), Err(BEHIND_PLACED));
+        assert_eq!(plan(&[placement, fill(2032, 32, true)], 2, true, &mut None), Err(BEHIND_PLACED));
         // Past its end: part of it is not the copy's.
-        assert_eq!(serving(&[placed, fill(2032, 64, true)]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placement, fill(2032, 64, true)]), Err(BEHIND_PLACED));
         // A later copy at its place over part of it decides, and does not
         // hold all of it.
-        let over = Does::Placed { dst: 2040, src: 4000, len: 8 };
-        assert_eq!(serving(&[placed, over, fill(2000, 64, true)]), Err(BEHIND_PLACED));
-        assert_eq!(serving(&[placed, over, fill(2040, 8, true)]), Ok((vec![], vec![(2, 1)])));
+        let over = placed(2040, 4000, 8);
+        assert_eq!(serving(&[placement, over, fill(2000, 64, true)]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placement, over, fill(2040, 8, true)]), Ok((vec![], vec![(2, 1)])));
         // Something behind it reads its bytes on the CPU: title memory, where
         // they are only once the flights have landed.
-        assert_eq!(serving(&[placed, fill(2000, 8, true), Does::Read { from: 2010, to: 2012, asked: false }]), Err(BEHIND_PLACED));
-        assert_eq!(serving(&[placed, fill(2000, 8, true), fill(2050, 4, false)]), Err(BEHIND_PLACED));
-        assert_eq!(serving(&[placed, fill(2000, 8, true), Does::Placed { dst: 6000, src: 2010, len: 8 }]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placement, fill(2000, 8, true), Does::Read { from: 2010, to: 2012, asked: false }]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placement, fill(2000, 8, true), fill(2050, 4, false)]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placement, fill(2000, 8, true), placed(6000, 2010, 8)]), Err(BEHIND_PLACED));
         // A copy behind it in its way still refuses.
-        assert_eq!(serving(&[placed, fill(2000, 8, true), copy(2000, 5000, 8, true)]), Err(BEHIND_PLACED));
+        assert_eq!(serving(&[placement, fill(2000, 8, true), copy(2000, 5000, 8, true)]), Err(BEHIND_PLACED));
     }
 
     /// Whatever the steps, done level by level (in a level every read
@@ -1462,7 +1479,7 @@ mod tests {
         let fill = |src| Does::Fill { src, len: 0x100, asked: true, to: true };
         let mut does = vec![
             fill(0x1000),
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            placed(0x1000, 0x9000, 0x200),
             fill(0x1080),
             fill(0x1180),
         ];
@@ -1477,22 +1494,41 @@ mod tests {
         assert!(plan(&does, 2, true, &mut None).is_ok());
         // A buffer copy between them that writes what the fill reads: left alone.
         let mut does = vec![
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            placed(0x1000, 0x9000, 0x200),
             Does::Copy { dst: 0x1040, src: 0x5000, len: 0x80, asked: false },
             fill(0x1080),
         ];
         assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 0);
         // Nothing in the air writes any of it: the CPU's fill is right.
-        let mut does = vec![Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 }, Does::Fill { src: 0x1080, len: 0x100, asked: false, to: true }];
+        let mut does = vec![placed(0x1000, 0x9000, 0x200), Does::Fill { src: 0x1080, len: 0x100, asked: false, to: true }];
         assert_eq!(read_behind_placed(&mut does, &[(0x4000, 0x5000)]), 0);
         // Two copies in a row: the bytes are followed back through both.
         let mut does = vec![
-            Does::Placed { dst: 0x9000, src: 0x7000, len: 0x200 },
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            placed(0x9000, 0x7000, 0x200),
+            placed(0x1000, 0x9000, 0x200),
             fill(0x1080),
         ];
         assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 1);
         assert!(matches!(does[2], Does::Fill { src: 0x7080, .. }));
+    }
+
+    #[test]
+    fn unrelated_card_fill_cannot_bypass_placed_copy_waits() {
+        let wait = Does::Placed { dst: 1000, src: 2000, len: 64, waits_for_source: true };
+        let other = fill(5000, 64, true);
+        let read = Does::Read { from: 1000, to: 1064, asked: false };
+        let does = [placed(1000, 2000, 64), read, other];
+        for stage in [1, 2] {
+            assert!(plan(&[wait, other], stage, true, &mut None).is_err());
+            let chosen = plan(&does, stage, true, &mut None).unwrap();
+            assert_eq!(chosen, [(2, 0)]);
+            assert!(placed_read_on_cpu(&does, &[(2000, 2064)], &chosen));
+            assert!(!placed_read_on_cpu(&does, &[(5000, 5064)], &chosen));
+
+            let does = [fill(1000, 64, true), placed(1000, 2000, 64), other];
+            let chosen = plan(&does, stage, true, &mut None).unwrap();
+            assert!(!placed_read_on_cpu(&does, &[(1000, 1064)], &chosen));
+        }
     }
 
     #[test]

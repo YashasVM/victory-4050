@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[target.x86_64-pc-windows-msvc]
+# Tuned for this PC's 13th Gen Intel Core i5-13420H (AVX2, FMA, BMI2, VNNI, AES, SHA)
+rustflags = ["-C", "target-cpu=native"]

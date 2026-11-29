@@ -408,9 +408,30 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Reserved pages that have been shown in a deferred view and therefore
+    /// can no longer be exchanged by [`arrange`].
+    deferred_views: Box<[std::sync::atomic::AtomicU64]>,
 }
 
 impl Section {
+    fn page_committed(&self, page: usize) -> bool {
+        self.committed[page / 64].load(Ordering::Acquire) & (1 << (page % 64)) != 0
+    }
+
+    fn mapped_window(&self) -> Option<usize> {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
+        if !*ON {
+            return None;
+        }
+        let base = *self.window.get_or_init(|| {
+            // SAFETY: the whole of a section we own.
+            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+        });
+        (base != 0).then_some(base)
+    }
+
     /// Where bytes of `n` pages from page `index` on can be written,
     /// whether or not the pages are mapped anywhere, committed.
     ///
@@ -423,20 +444,11 @@ impl Section {
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
         use std::sync::atomic::Ordering;
-        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
+        if index.checked_add(n)? > self.pages {
             return None;
         }
-        let base = *self.window.get_or_init(|| {
-            // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
-        });
-        if base == 0 {
-            return None;
-        }
-        let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
+        let base = self.mapped_window()?;
+        let missing = |page: usize| !self.page_committed(page);
         let mut page = index;
         while page < index + n {
             if !missing(page) {
@@ -456,6 +468,36 @@ impl Section {
             page += run;
         }
         Some(base + index * PAGE)
+    }
+
+    /// Reads committed ranges and supplies zeros for untouched pages. The
+    /// sections used here start out reserved and cannot be decommitted.
+    fn read_reserved(&self, offset: usize, to: *mut u8, len: usize) -> Option<()> {
+        let end = offset.checked_add(len)?;
+        if end > self.pages * PAGE {
+            return None;
+        }
+        let base = self.mapped_window()?;
+        let mut at = offset;
+        while at < end {
+            let page = at / PAGE;
+            let committed = self.page_committed(page);
+            let next = (page + 1..end.div_ceil(PAGE))
+                .find(|&p| self.page_committed(p) != committed)
+                .map_or(end, |p| p * PAGE);
+            // SAFETY: the caller provided `len` bytes; the section and its
+            // mapping live throughout the call. Read only committed pages.
+            unsafe {
+                let dst = to.add(at - offset);
+                if committed {
+                    std::ptr::copy_nonoverlapping((base + at) as *const u8, dst, next - at);
+                } else {
+                    std::ptr::write_bytes(dst, 0, next - at);
+                }
+            }
+            at = next;
+        }
+        Some(())
     }
 }
 
@@ -771,6 +813,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        deferred_views: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
@@ -845,7 +888,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.commit_shown(slice.index, at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -1247,7 +1290,10 @@ fn arrange(base: usize, pages: &[usize]) {
         }
         return;
     }
-    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    let fresh = |index: usize| {
+        !section.page_committed(index)
+            && section.deferred_views[index / 64].load(Ordering::Acquire) & (1 << (index % 64)) == 0
+    };
     // Which number has which slice of the section.
     let mut owner: HashMap<usize, usize> = table
         .pages
@@ -2336,6 +2382,7 @@ fn use_soft_views() {
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
         runs: soft_runs,
+        prepare_write: soft_prepare_write,
     });
 }
 
@@ -2494,13 +2541,15 @@ fn unlazy(at: usize) -> bool {
 /// `who`: whose view it is, for the counts (`None`: what stays of one that
 /// was cut).
 fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who: Option<Soft>) -> bool {
-    // The pages are committed now, as mapping a view commits them: the GPU
-    // side reads and writes them through views of its own of the section
-    // (ours, [`soft_read`]; its own, where it puts bytes in beside a guard),
-    // and a page nothing has written yet would fault there. Through the
-    // section's view, once a page ([`Section::window`]); without that view
-    // (`VICTORY_SECTION_WINDOW=0`) a view of the host's, as before.
-    if slice.section.window(slice.index, len / PAGE).is_none() {
+    // Readers and alias writers of soft views can prepare the backing on
+    // access. Other lazy views keep their backing committed ahead of time.
+    let deferred = defer_soft_commit() && soft_views() != 0;
+    let available = if deferred {
+        slice.section.mapped_window()
+    } else {
+        slice.section.window(slice.index, len / PAGE)
+    };
+    if available.is_none() {
         return map(physical, base, len, slice);
     }
     let own = physical.holes.remove(&base) == Some(len);
@@ -2508,6 +2557,11 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
         split(base, len);
         if !one_placeholder_there(base, len) {
             return map(physical, base, len, slice);
+        }
+    }
+    if deferred {
+        for page in slice.index..slice.index + len / PAGE {
+            slice.section.deferred_views[page / 64].fetch_or(1 << (page % 64), Ordering::Release);
         }
     }
     // Known as in the books alone before the GPU side is told of the view:
@@ -2531,6 +2585,32 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
         count(who, 1);
     }
     true
+}
+
+/// Bookkeeping-only views can leave their backing reserved until an access:
+/// materialization commits the real view, and soft accesses commit directly.
+fn defer_soft_commit() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_SECTION_DEFER").is_some_and(|v| v == "1") && !on_wine() && !port_on()
+    });
+    *ON
+}
+
+/// Before a GPU landing writes through an unguarded alias, commit any pages
+/// it touches that are only mapped in the title's books.
+fn soft_prepare_write(at: usize, len: usize) -> bool {
+    if len == 0 || !defer_soft_commit() || !maybe_lazy(at, len) {
+        return true;
+    }
+    let end = at.saturating_add(len);
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    let first = lazy.range(..=at).next_back().filter(|(base, view)| **base + view.0 > at);
+    let rest = lazy.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+    first.into_iter().chain(rest).all(|(&base, (size, slice))| {
+        let from = (at.max(base) - base) / PAGE;
+        let to = (end.min(base + size) - base).div_ceil(PAGE);
+        slice.section.window(slice.index + from, to - from).is_some()
+    })
 }
 
 /// [`map`], or [`map_lazy`] for `lazy`.
@@ -2564,16 +2644,20 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     };
     let n = (base + size - at).min(len);
     let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
-    // Committed, as the view would be when mapped: a page nothing wrote
-    // reads as zeros, as it would there. (The section is held: its view
-    // stands while the bytes are copied, whatever the title unmaps.)
-    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+    let index = slice.index + first;
+    let read = if defer_soft_commit() {
+        slice.section.read_reserved(index * PAGE + within, to, n)
+    } else {
+        slice.section.window(index, (within + n).div_ceil(PAGE)).map(|window| {
+            // SAFETY: the section holds the committed view during the copy,
+            // and the caller provided space for the part we read.
+            unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
+        })
+    };
+    if read.is_none() {
         materialize_for(at, n, Touch::Asked);
         return (false, n);
-    };
-    // SAFETY: `n` committed bytes of the section's view; the caller's `to`
-    // holds as many. The title's writes to the pages race as on the console.
-    unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
+    }
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
     (true, n)
@@ -3837,5 +3921,27 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn reading_untouched_section_pages_returns_zero_without_committing() {
+        if on_wine() {
+            return;
+        }
+        let mut pages = [0; 2];
+        let mut count = pages.len();
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let slice = page_table().pages.get(&pages[0]).unwrap().clone();
+        let section = &slice.section;
+        assert_eq!(slice.index, 0);
+        assert!(write_physical(&pages[..1], PAGE - 2, &[11, 12]));
+        let mut out = [0xff; 4];
+        assert_eq!(section.read_reserved(PAGE - 2, out.as_mut_ptr(), out.len()), Some(()));
+        assert_eq!(out, [11, 12, 0, 0]);
+        assert!(!section.page_committed(1));
+        assert!(write_physical(&pages[1..], 0, &[13, 14]));
+        assert_eq!(section.read_reserved(PAGE - 2, out.as_mut_ptr(), out.len()), Some(()));
+        assert_eq!(out, [11, 12, 13, 14]);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 }

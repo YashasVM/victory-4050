@@ -5,7 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -589,9 +589,10 @@ fn record_key(handle: u64) -> u64 {
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose last upload left a held level without tiles (the card had no
 /// room, or no heap could be had), and when (`crate::host::moment`). A
-/// texture pass makes their slots due again once the card has room
+/// texture pass makes their slots due again when the tiles can fit
 /// ([`HostHeap::texture_slots_waiting`]).
-static WAITING: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+type WaitingLevels = std::collections::BTreeMap<u64, (u64, Weak<crate::resource::HostTexture>)>;
+static WAITING: Mutex<WaitingLevels> = Mutex::new(std::collections::BTreeMap::new());
 
 /// The last upload of the placed texture at `start` left a held level
 /// without tiles. A texture picked by index is uploaded once and then
@@ -600,8 +601,8 @@ static WAITING: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::co
 /// blurred, or black if no level had tiles) for as long as the title left
 /// its memory alone, where a texture refused for want of room is tried
 /// again.
-pub(crate) fn levels_waiting(start: u64) {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::host::moment());
+pub(crate) fn levels_waiting(start: u64, copy: &Arc<crate::resource::HostTexture>) {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, (crate::host::moment(), Arc::downgrade(copy)));
 }
 
 /// Placed textures (by the start of their memory) filled while the runtime
@@ -3091,18 +3092,18 @@ impl HostHeap {
     /// its draw. Returns how many it made.
     /// shortcut: the starts are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
-    /// Levels on demand (`crate::tiles`): the card has room, so the slots
-    /// of up to [`Self::WAITING_A_PASS`] placed textures whose upload left
+    /// Levels on demand (`crate::tiles`): the slots of up to
+    /// [`Self::WAITING_A_PASS`] placed textures whose upload left
     /// a held level without tiles at least a second ago
     /// ([`levels_waiting`]) are due again from the next frame, as memory
     /// mapped under them would make them
     /// ([`HostHeap::texture_slots_remapped`]): the upload then gives the
-    /// level its tiles. To be called only while the card has room: without
-    /// it the upload would give nothing again. Slots tables read are left
+    /// level its tiles. The level must fit in a heap that already exists or
+    /// the card must have room for a new heap. Slots tables read are left
     /// to their draws (`texture.rs` `upload` asks again for those). Returns
     /// how many slots it made due.
     /// shortcut: kept in one place for all heaps, as the starts below.
-    pub(crate) fn texture_slots_waiting(&self, frame: u64) -> usize {
+    pub(crate) fn texture_slots_waiting(&self, frame: u64, room: bool) -> usize {
         if self.sampler {
             return 0;
         }
@@ -3111,9 +3112,18 @@ impl HostHeap {
             if waiting.is_empty() {
                 return 0;
             }
+            let available = if room { 0 } else { crate::tiles::most_free_tiles() };
+            if !room && available == 0 {
+                return 0;
+            }
             let starts: Vec<u64> = waiting
                 .iter()
-                .filter(|&(_, &since)| crate::host::long_ago(since, 1000, 2))
+                .filter(|(_, (since, copy))| {
+                    crate::host::long_ago(*since, 1000, 2)
+                        && (room || copy.upgrade().is_some_and(|copy| {
+                            copy.tiled.as_ref().is_some_and(|tiled| tiled.can_retry_with_tiles(available))
+                        }))
+                })
                 .map(|(&start, _)| start)
                 .take(Self::WAITING_A_PASS)
                 .collect();

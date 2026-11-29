@@ -48,7 +48,8 @@ param(
     # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [switch]$IgnoreSavedSettings
 )
 $repo = Split-Path $PSScriptRoot -Parent
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
@@ -58,7 +59,7 @@ $preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'
 $menu = [ordered]@{}
-if (Test-Path -LiteralPath $menuFile) {
+if (-not $IgnoreSavedSettings -and (Test-Path -LiteralPath $menuFile)) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
         if ($line -match '^\s*(VICTORY_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
     }

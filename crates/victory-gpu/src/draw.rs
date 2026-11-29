@@ -3505,11 +3505,9 @@ impl State {
             host.texture_views_remade();
             host.texture_slots_flip();
         });
-        // And with room, the textures whose upload left a held level
-        // without the card's memory are uploaded again.
-        if room {
-            before(0, || host.texture_slots_waiting(frame));
-        }
+        // A held level can use space in an existing tile heap even when
+        // the card has no room for another heap.
+        before(0, || host.texture_slots_waiting(frame, room));
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =

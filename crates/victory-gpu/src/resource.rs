@@ -2005,7 +2005,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
+    if filled < floor && std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_none() {
         return true;
     }
     match memory {
@@ -3671,8 +3671,10 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
+    // in no texel). Reserved (tiled on-demand) textures must bypass the pool
+    // so they are created via CreateReservedResource instead of committed blocks.
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())

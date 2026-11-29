@@ -617,11 +617,13 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
 /// the title's pages, all of it one run of a section: in a view of ours of
 /// the whole section, which is never guarded (`crate::watch`) nor changed.
 ///
-/// The section's pages are reserved and the runtime commits each before it
-/// shows it, which holds for every view of the section. The caller holds
+/// The runtime prepares the section's pages before alias writes. The caller holds
 /// `crate::watch::title_memory_reading`: until it lets go the title sees
 /// the same pages at `at`.
 pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
+    if crate::watch::soft().is_some_and(|hooks| !(hooks.prepare_write)(at, len)) {
+        return None;
+    }
     let known = {
         let v = views();
         let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
@@ -658,6 +660,9 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
 /// in no view of a section, or in very many. While the caller holds
 /// `crate::watch::title_memory_reading`.
 pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
+    if crate::watch::soft().is_some_and(|hooks| !(hooks.prepare_write)(page, K64)) {
+        return None;
+    }
     for asked in [false, true] {
         {
             let v = views();

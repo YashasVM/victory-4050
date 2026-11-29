@@ -474,31 +474,57 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// Sorts and coalesces answered page ranges for [`ahead_covers`].
+fn normalize_ahead(ahead: &mut Vec<(usize, usize)>) {
+    if ahead.len() <= 1 {
+        return;
+    }
+    ahead.sort_unstable();
+    let mut out = 0usize;
+    for i in 1..ahead.len() {
+        let (a, b) = ahead[i];
+        if a <= ahead[out].1 {
+            ahead[out].1 = ahead[out].1.max(b);
+        } else {
+            out += 1;
+            ahead[out] = (a, b);
+        }
+    }
+    ahead.truncate(out + 1);
+}
+
+#[inline]
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let idx = ahead.partition_point(|&(a, _)| a <= first);
+    idx > 0 && ahead[idx - 1].1 >= last
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
 /// submissions refresh thousands of host copies (6,664 askings a frame,
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
-/// left to `writes`.
-pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+/// left to `writes`. Returns whether the caller should clear the per-flush
+/// answers when done. A submission-wide asking stays until [`ask_once_end`].
+pub(crate) fn ask_ahead(ranges: impl IntoIterator<Item = (usize, usize)>) -> bool {
+    // The submission's one asking stands ([`ask_once`]): skip allocating,
+    // filtering, and sorting ranges when the journal is already active.
+    if journal().kept {
+        return false;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
+        .into_iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .map(|(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         // Nor memory whose owner tells its writes.
         .filter(|&(first, last)| !owned(first, last))
         .collect();
     if pieces.len() < 2 {
-        return;
+        return true;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
     // The runs asked about: pieces close together, with the pages between
     // them, which the kernel's asking walks and resets too.
     let mut runs = Vec::new();
@@ -523,6 +549,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for &(i, k, ..) in &runs {
         ask_run(&pieces[i..k], &mut asked, &mut written);
     }
+    normalize_ahead(&mut asked);
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
@@ -531,6 +558,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    true
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -709,7 +737,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
+    ask_ahead(ranges.iter().copied());
     ask_rest(ranges);
 }
 
@@ -842,11 +870,12 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
-    // (Those held, and no others: a range's bits found since are no reason
-    // to ask about a range not held.)
+    // Only ask about ranges held above; check newly appended answers separately.
+    let grouped = ahead.len();
     let mut written = Vec::new();
     for (first, last) in alone {
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        if !ahead_covers(&ahead[..grouped], first, last)
+            && !ahead[grouped..].iter().any(|&(a, b)| a <= first && last <= b)
             && !owned(first, last)
             && let Some(pages) = kernel_written(first, last)
         {
@@ -854,6 +883,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             ahead.push((first, last));
         }
     }
+    normalize_ahead(&mut ahead);
     note_hot(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
@@ -940,7 +970,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
     let of = |j: &Journal| j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if ahead_covers(&j.ahead, first, last) {
         return Some((j.ahead_asked, of(&j)));
     }
     // Its owner tells its writes: an asking of its own, with nothing asked.
@@ -962,7 +992,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_covers(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -1052,7 +1082,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     }
     let known = known || owned(first, last);
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_covers(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3302,6 +3332,9 @@ pub struct SoftViews {
     /// `(address, bytes)`: the parts of the range such views show, in
     /// order, those that touch as one: `(address, bytes)`.
     pub runs: fn(usize, usize) -> Vec<(usize, usize)>,
+    /// Makes the backing pages of any soft views in a range writable before
+    /// a GPU result is stored through an alias of the title's view.
+    pub prepare_write: fn(usize, usize) -> bool,
 }
 
 static SOFT_VIEWS: std::sync::OnceLock<SoftViews> = std::sync::OnceLock::new();
@@ -3518,6 +3551,7 @@ pub(crate) mod test_books {
         super::use_soft_views(super::SoftViews {
             materialize: |_, _| false,
             fault: |_, _| false,
+            prepare_write: |_, _| true,
             read: |at, to, len| {
                 let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
                 let readable = |view: &&(usize, usize, usize)| view.2 != 0 && (view.0..view.0 + view.1).contains(&at);
@@ -3549,6 +3583,20 @@ pub(crate) mod test_books {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn ahead_answers_cover_adjacent_pages_and_preserve_gaps() {
+        let mut ranges = vec![(8, 11), (2, 4), (3, 5), (5, 6), (8, 9)];
+        normalize_ahead(&mut ranges);
+        assert_eq!(ranges, [(2, 6), (8, 11)]);
+        assert!(ahead_covers(&ranges, 2, 6));
+        assert!(ahead_covers(&ranges, 9, 11));
+        assert!(!ahead_covers(&ranges, 1, 3));
+        assert!(!ahead_covers(&ranges, 5, 8));
+        assert!(!ahead_covers(&ranges, 6, 8));
+        assert!(!ahead_covers(&ranges, 10, 12));
+        assert!(!ahead_covers(&[], 2, 6));
+    }
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
@@ -3963,7 +4011,7 @@ mod tests {
         assert_ne!(p, 0);
         // One range: `ask_ahead` leaves it.
         let ranges = [(p, p + 4 * PAGE)];
-        ask_ahead(&ranges);
+        ask_ahead(ranges);
         let (copied, _) = writes(p, p + 4 * PAGE, false).expect("watched");
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };

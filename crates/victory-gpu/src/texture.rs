@@ -899,12 +899,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // (the card had no room, or no heap could be had), and nothing else
     // would record an upload again until the title writes the texture: the
     // level stayed empty, the texture blurred or black. Asked again about
-    // once a second, and only when the card has room; the staging buffer
-    // still holds the level's bytes.
+    // once a second, when a level can fit in an existing heap or the card
+    // has room for a new heap. The staging buffer still holds its bytes.
     if staging.on_demand {
         let since = staging.waiting.load(Relaxed);
         if since != 0 && crate::host::long_ago(since, 1000, 2) {
-            if crate::resource::room_lately() {
+            if crate::resource::room_lately()
+                || copy.tiled.as_ref().is_some_and(crate::tiles::Tiled::can_retry_from_pool)
+            {
                 staging.waiting.store(0, Relaxed);
                 staging.dirty.store(true, Relaxed);
                 crate::tiles::STATS[10].fetch_add(1, Relaxed);
@@ -1006,13 +1008,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     list.defer_texture(staging.clone());
+    let copy = copy.clone();
     list.defer_host(move || {
         let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.
         if waiting {
-            crate::descriptor::host::levels_waiting(staging.memory as u64);
+            crate::descriptor::host::levels_waiting(staging.memory as u64, &copy);
         }
     });
 }
@@ -1139,7 +1142,7 @@ impl PreludeUpload {
                 // A texture picked by index has no staging buffer after this
                 // upload: its slots are made due again by the texture pass.
                 if waiting {
-                    crate::descriptor::host::levels_waiting(self.staging.memory as u64);
+                    crate::descriptor::host::levels_waiting(self.staging.memory as u64, &self.copy);
                 }
             }
             None => self.staging.note_held(),

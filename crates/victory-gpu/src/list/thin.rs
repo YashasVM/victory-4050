@@ -450,9 +450,7 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed(kind, std::ptr::null(), RecordingMode::ThinBack)).cast_const().cast()
 }
 
 fn start() {

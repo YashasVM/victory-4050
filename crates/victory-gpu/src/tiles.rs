@@ -147,11 +147,18 @@ impl Heap {
 /// the card (a texture names its heaps by place).
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
+/// The most free tiles an upload can take without making a heap. A level
+/// can span free runs within one heap.
+pub(crate) fn most_free_tiles() -> u32 {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.iter().flatten().map(Heap::free_tiles).max().unwrap_or(0)
+}
+
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+fn take(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
@@ -160,6 +167,9 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
+            if !allow_new_heap {
+                return None;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -378,7 +388,9 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // Even when `!room`, still satisfy held levels from ALREADY-ALLOCATED
+        // tile heaps (zero new VRAM), only blocking new 64 MiB heap creation.
+        let changed = self.give_locked(&mut given, queue, device, texture, named, named, room, card);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -414,6 +426,8 @@ impl Tiled {
             device,
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
+            levels,
+            true,
             levels,
         );
         // Only levels that actually received tiles (or already had them) saw
@@ -470,6 +484,31 @@ impl Tiled {
         self.without_locked(&given, levels)
     }
 
+    /// Whether a level left waiting by the last upload could fit in a heap
+    /// already allocated. This is a hint; the upload checks again when it
+    /// maps the level on the queue.
+    pub(crate) fn can_retry_from_pool(&self) -> bool {
+        self.can_retry_with_tiles(most_free_tiles())
+    }
+
+    pub(crate) fn can_retry_with_tiles(&self, available: u32) -> bool {
+        if available == 0 {
+            return false;
+        }
+        let named = self.held.load(Ordering::Relaxed) | self.card.load(Ordering::Relaxed);
+        let missing = self.without(named);
+        if missing == 0 {
+            return false;
+        }
+        let standard_mask = (1u32 << self.standard.len()) - 1;
+        (missing & !standard_mask != 0 && self.packed <= available)
+            || self
+                .standard
+                .iter()
+                .enumerate()
+                .any(|(level, &tiles)| missing & (1 << level) != 0 && tiles <= available)
+    }
+
     fn without_locked(&self, given: &Given, levels: u32) -> u32 {
         let first_packed = self.standard.len() as u32;
         let mut without = 0;
@@ -504,9 +543,10 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, named, may, true, may)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn give_locked(
         &self,
         given: &mut Given,
@@ -515,22 +555,26 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        allow_new_heap: bool,
+        must_allow_heap: u32,
     ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
-        // (subresource, tiles, the level if it has tiles of its own) to map now.
-        let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
+        // (subresource, tiles, the level if it has tiles of its own, allow_heap) to map now.
+        let mut wanted: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
         for level in 0..first_packed {
             if !given.levels[level as usize] && now(level) {
-                wanted.push((level, self.standard[level as usize], Some(level as usize)));
+                let must = level < 32 && must_allow_heap & (1 << level) != 0;
+                wanted.push((level, self.standard[level as usize], Some(level as usize), allow_new_heap || must));
             }
         }
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
-            wanted.push((first_packed, self.packed, None));
+            let must = (first_packed..self.levels).any(|l| l < 32 && must_allow_heap & (1 << l) != 0);
+            wanted.push((first_packed, self.packed, None, allow_new_heap || must));
         }
-        for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+        for (subresource, tiles, level, can_grow) in wanted {
+            let Some((heap, index, runs)) = take(device, tiles, can_grow) else {
                 continue;
             };
             let at = D3D12_TILED_RESOURCE_COORDINATE {
@@ -1244,7 +1288,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true).expect("a tile")).collect();
         give_back(singles[0].1, &singles[0].2);
         give_back(singles[2].1, &singles[2].2);
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
@@ -1362,7 +1406,7 @@ void look() {
     }
 
     fn a_full_card_keeps_new_levels_waiting(rig: &mut Rig) {
-        rig.step = "step 6, no room on the card: held levels wait, and get their tiles when asked again";
+        rig.step = "step 6, no room on the card: held levels wait for free tiles";
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
         let (texture, tiled) = rig.reserved(&desc);
         let layout = rig.footprints(&desc);
@@ -1374,23 +1418,35 @@ void look() {
                 assert!(all(bytes, want), "{what}: level {level} reads {bytes:?}, wanted {want}");
             }
         };
-        // No room: nothing is given, the held levels are said to wait,
-        // nothing is shown, every level reads zeros.
+        // Hold the free tiles in existing heaps so this upload cannot
+        // reuse them. No level is shown and every level reads zeros.
+        let reserved: Vec<_> = std::iter::from_fn(|| take(&rig.device, most_free_tiles(), false)).collect();
         let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), false);
         rig.check("an upload without room");
         assert!(!changed && waiting, "without room: changed {changed}, waiting {waiting}");
         assert_eq!(tiled.given_bytes(), 0, "without room no tile is given");
         assert_eq!(tiled.first_shown(), None);
+        assert!(!tiled.can_retry_from_pool());
         read_as_given(rig, "without room");
-        // Asked again with room: the same levels get theirs.
-        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), true);
-        rig.check("the upload again, with room");
-        assert!(changed && !waiting, "with room: changed {changed}, waiting {waiting}");
+        // Make an existing heap available and retry with the growth gate
+        // still closed. The unchanged staged data becomes visible.
+        let free = take(&rig.device, 1, true).unwrap();
+        for (_, index, runs) in reserved.into_iter().chain([free]) {
+            give_back(index, &runs);
+        }
+        let heaps_before = STATS[3].load(Ordering::Relaxed);
+        assert!(tiled.can_retry_from_pool());
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), false);
+        rig.check("the upload again, with free tiles");
+        assert!(changed && !waiting, "with free tiles: changed {changed}, waiting {waiting}");
+        assert_eq!(STATS[3].load(Ordering::Relaxed), heaps_before);
+        assert!(!tiled.can_retry_from_pool());
         assert!(tiled.has_tiles(3) && !tiled.has_tiles(2));
         assert_eq!(tiled.first_shown(), Some(3));
-        read_as_given(rig, "with room");
+        read_as_given(rig, "with free tiles");
         // More levels held and no room again: the ones that have tiles
         // are brought up to date, the new ones wait, the view stays.
+        let reserved: Vec<_> = std::iter::from_fn(|| take(&rig.device, most_free_tiles(), false)).collect();
         let before = tiled.given_bytes();
         let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), false);
         rig.check("more levels held, without room");
@@ -1398,6 +1454,9 @@ void look() {
         assert_eq!(tiled.given_bytes(), before);
         assert_eq!(tiled.first_shown(), Some(3));
         read_as_given(rig, "more levels without room");
+        for (_, index, runs) in reserved {
+            give_back(index, &runs);
+        }
         // The card's own write is not kept waiting, and brings only its
         // own level: level 1 still waits although it is held.
         assert_eq!(tiled.claim(1 << 0), 1 << 0);

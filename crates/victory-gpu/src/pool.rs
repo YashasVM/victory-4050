@@ -10,12 +10,10 @@
 //! forty seconds of a world without its textures.
 //! `VICTORY_TEXTURE_POOL=0` makes every one an allocation of its own again.
 //!
-//! A piece given back is used again only two seconds later (nothing the card
-//! was told before that is still running: Windows resets a card that takes
-//! that long over one submission), and by then no list names it (the owners' rule, as for allocations of their own): a
-//! texture's piece comes back when the last reference to the host texture
-//! goes (an object of ours the texture holds says so), a staging buffer's
-//! when the last list that recorded its copy is reset.
+//! A texture's piece rests after its last reference goes: a list that's
+//! already running may still find the texture by descriptor index. An
+//! upload staging slice is named only by the copy commands that hold it.
+//! It can be reused when its last owner goes, after those commands finish.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -374,10 +372,19 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
+    fn give_now(&mut self, piece: Piece) -> bool {
+        self.blocks[piece.block].as_mut().is_some_and(|block| {
+            block.free.give(piece.start, piece.len);
+            self.free_bytes += piece.len;
+            block.free.whole(BLOCK)
+        })
+    }
+
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        let limit = self.spare.min(SPARES.load(Ordering::Relaxed));
+        self.reclaim(now, limit, false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -386,11 +393,7 @@ impl<B: Clone> Pool<B> {
             && ready <= now
         {
             self.resting.pop_front();
-            if let Some(block) = self.blocks[piece.block].as_mut() {
-                block.free.give(piece.start, piece.len);
-                self.free_bytes += piece.len;
-                any |= block.free.whole(BLOCK);
-            }
+            any |= self.give_now(piece);
         }
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
@@ -667,7 +670,7 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        lock(&STAGING).give_now(self.0);
     }
 }
 
@@ -1381,6 +1384,19 @@ mod tests {
     }
 
     #[test]
+    fn staging_can_reuse_a_released_slice_in_the_same_tick() {
+        let mut pool = Pool::new(STAGING_KEPT);
+        let (piece, _, _) = pool.take(BLOCK / 2, 512, 0, || Some(1)).unwrap();
+        let (held, _, _) = pool.take(BLOCK / 2, 512, 0, || None).unwrap();
+        assert!(!pool.give_now(piece));
+        let (reused, _, again) = pool.take(BLOCK / 2, 512, 0, || None).unwrap();
+        assert_eq!(reused, piece);
+        assert!(again);
+        assert_ne!(reused, held);
+        assert_eq!(pool.blocks(), 1);
+    }
+
+    #[test]
     fn the_census_counts_what_is_free_resting_and_how_full_blocks_are() {
         let mut pool: Pool<u32> = Pool::new(2);
         let (kept, ..) = pool.take(BLOCK / 2, 64 << 10, 0, || Some(1)).unwrap();
@@ -1490,6 +1506,7 @@ mod tests {
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
         let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.reclaim(0, SPARE, true);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -1819,7 +1836,6 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).rested(u64::MAX);
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.

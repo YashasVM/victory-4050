@@ -659,12 +659,13 @@ const MAKING: u8 = 3;
 fn slow_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
-            usize::MAX
-        } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
-        }
+        let restrict = std::env::var_os("VICTORY_PIPELINE_SLOW").is_none_or(|v| v != "0");
+        slow_limit_for(configured_worker_count(), restrict)
     })
+}
+
+fn slow_limit_for(workers: usize, restrict: bool) -> usize {
+    if restrict { (workers / 4).max(1) } else { usize::MAX }
 }
 
 struct Queue {
@@ -798,14 +799,9 @@ fn next(screens_only: bool) -> Arc<Pending> {
     }
 }
 
-/// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
-/// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    worker_count_for(asked, processors, false)
-}
-
-fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+/// The regular pipeline worker count. An explicit count overrides the processor
+/// and RAM-based defaults.
+fn worker_count(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
@@ -813,18 +809,25 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
-fn workers() -> bool {
-    static RUNNING: OnceLock<bool> = OnceLock::new();
-    *RUNNING.get_or_init(|| {
-        let mut running = false;
-        let workers = worker_count_for(
+fn configured_worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        worker_count(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
-        );
+        )
+    })
+}
+
+/// Starts the regular workers and any dedicated screen workers on first use.
+fn workers() -> bool {
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    *RUNNING.get_or_init(|| {
+        let mut running = false;
+        let workers = configured_worker_count();
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
@@ -894,15 +897,23 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
-        assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        assert_eq!(worker_count(None, 1, false), 2);
+        assert_eq!(worker_count(None, 24, false), 16);
+        assert_eq!(worker_count(None, 64, false), 16);
+        assert_eq!(worker_count(Some(0), 24, false), 1);
+        assert_eq!(worker_count(Some(20), 24, false), 20);
+        assert_eq!(worker_count(None, 8, true), 6);
+        assert_eq!(worker_count(None, 16, true), 8);
+        assert_eq!(worker_count(None, 24, true), 8);
+        assert_eq!(worker_count(Some(12), 8, true), 12);
+    }
+
+    #[test]
+    fn slow_limit_uses_the_configured_regular_worker_count() {
+        assert_eq!(slow_limit_for(worker_count(Some(3), 12, true), true), 1);
+        assert_eq!(slow_limit_for(worker_count(None, 24, true), true), 2);
+        assert_eq!(slow_limit_for(worker_count(None, 24, false), true), 4);
+        assert_eq!(slow_limit_for(worker_count(Some(3), 12, true), false), usize::MAX);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

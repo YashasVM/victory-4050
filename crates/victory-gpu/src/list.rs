@@ -120,6 +120,9 @@ struct List {
     uploads: std::sync::Mutex<Vec<Upload>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
+    /// The translation worker can obtain a host list at its next reset.
+    #[cfg(windows)]
+    thin_back: bool,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -379,6 +382,20 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+#[cfg(windows)]
+impl List {
+    /// A thin recording can borrow from the pool at reset. Direct lists
+    /// still need a replacement for their next call from the title.
+    fn take_submitted_host(&mut self) -> Option<crate::host::HostList> {
+        if self.thin_back {
+            return self.host.take();
+        }
+        let fresh = fresh_list()?;
+        fresh.leave_open();
+        self.host.replace(fresh)
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -534,16 +551,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.take_submitted_host() else {
             continue;
         };
         // (Submitted again without a reset: it runs closed, empty.)
@@ -608,17 +619,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).take_submitted_host() else {
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)
@@ -710,17 +715,29 @@ fn new_list(
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
     if thin::on() {
-        let mut list = boxed(kind, pipeline, true);
+        let mut list = boxed(kind, pipeline, RecordingMode::ThinFront);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    object::hand_out(LIST, boxed(kind, pipeline, RecordingMode::Direct), iid, &LIST_IIDS, out)
 }
 
-/// A list; with `thin` one whose calls are written down (it has no host list).
-fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+enum RecordingMode {
+    Direct,
+    #[cfg(windows)]
+    ThinFront,
+    #[cfg(windows)]
+    ThinBack,
+}
+
+/// The thin front stores calls, and the back acquires a host list at reset.
+fn boxed(kind: u32, pipeline: This, mode: RecordingMode) -> Box<List> {
+    #[cfg(windows)]
+    let thin = matches!(mode, RecordingMode::ThinFront);
     #[cfg(not(windows))]
-    let _ = thin;
+    let thin = false;
+    #[cfg(not(windows))]
+    let _ = mode;
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -741,13 +758,15 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| matches!(mode, RecordingMode::Direct)).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
                 None
             }
         }),
+        #[cfg(windows)]
+        thin_back: matches!(mode, RecordingMode::ThinBack),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -819,6 +838,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.thin_back && list.host.is_none() {
+            list.host = fresh_list().inspect(|host| {
+                host.leave_open();
+            });
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
