@@ -395,14 +395,20 @@ fn overlaps(ranges: &[(usize, usize)], a: usize, b: usize) -> bool {
 fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.retain(|r| r.0 < r.1);
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match out.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => out.push((a, b)),
+    if !ranges.is_empty() {
+        let mut out = 0;
+        for i in 1..ranges.len() {
+            let (a, b) = ranges[i];
+            if a <= ranges[out].1 {
+                ranges[out].1 = ranges[out].1.max(b);
+            } else {
+                out += 1;
+                ranges[out] = (a, b);
+            }
         }
+        ranges.truncate(out + 1);
     }
-    out
+    ranges
 }
 
 thread_local! {

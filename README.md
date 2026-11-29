@@ -1,4 +1,6 @@
-# VIctory on NVIDIA
+# VIctory on NVIDIA — RTX 4050 optimizations
+
+This fork includes performance optimizations tuned for a GeForce RTX 4050 system. Use `Play-RTX4050-Optimized.cmd` for the RTX 4050 launcher; `scripts/bench-rtx4050.ps1` provides a benchmark workflow. The native CPU build setting targets the machine compiling the project, so builds may not run on older CPUs. Performance depends on the system and game workload.
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
