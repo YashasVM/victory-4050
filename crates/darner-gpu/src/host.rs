@@ -18377,12 +18377,13 @@ fn swap_buffers_switch() -> Option<u32> {
 
 /// The back buffers the swap chain should have: [`BUFFERS`] with FidelityFX's
 /// frame-generation chain, while frame generation is asked for, or without
-/// the switch; else the switch's count. The chain is made again for it at
-/// the next present, before Streamline is told its options (so frame
-/// generation switched on from the menu always finds [`BUFFERS`]).
-fn swap_buffers_for(switch: Option<u32>, fsr_chain: bool, framegen_asked: bool) -> u32 {
+/// the switch; else the switch's count. Streamline's frame-generation chain
+/// starts with all its buffers. The count is checked at each present before
+/// Streamline is told its options, so enabling frame generation from the menu
+/// always finds [`BUFFERS`].
+fn swap_buffers_for(switch: Option<u32>, fsr_chain: bool, streamline_framegen: bool) -> u32 {
     match switch {
-        Some(n) if !fsr_chain && !framegen_asked => n,
+        Some(n) if !fsr_chain && !streamline_framegen => n,
         _ => BUFFERS,
     }
 }
@@ -18396,13 +18397,12 @@ mod swap_buffers_tests {
         // Without the switch: always all of them.
         assert_eq!(swap_buffers_for(None, false, false), BUFFERS);
         assert_eq!(swap_buffers_for(None, false, true), BUFFERS);
-        // With it: its count while no frame generation is asked for.
-        assert_eq!(swap_buffers_for(Some(3), false, false), 3);
-        // Frame generation asked for (the menu switched it on): all again.
-        assert_eq!(swap_buffers_for(Some(3), false, true), BUFFERS);
-        // FidelityFX's frame-generation chain: always all.
-        assert_eq!(swap_buffers_for(Some(3), true, false), BUFFERS);
-        assert_eq!(SWAP_BUFFERS_NOW.load(Ordering::Relaxed), BUFFERS);
+        for count in 2..=BUFFERS {
+            assert_eq!(swap_buffers_for(Some(count), false, false), count);
+            assert_eq!(swap_buffers_for(Some(count), false, true), BUFFERS);
+            assert_eq!(swap_buffers_for(Some(count), true, false), BUFFERS);
+            assert_eq!(swap_buffers_for(Some(count), true, true), BUFFERS);
+        }
     }
 }
 
@@ -20147,7 +20147,7 @@ impl Host {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let tearing = tearing(&factory);
             tracing::info!(tearing, "swap chain: frames shown as soon as presented (DARNER_TEARING=0: at the next refresh)");
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -20174,6 +20174,12 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let buffers = swap_buffers_for(
+                swap_buffers_switch(),
+                fsr.is_some(),
+                matches!(&proxied, Some(Ok(_))),
+            );
+            desc.BufferCount = buffers;
             let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
@@ -20201,9 +20207,10 @@ impl Host {
                 }
             } };
             no_alt_enter(&swap_chain, hwnd);
-            crate::cardledger::swap_chain(&self.device, width, height, format, BUFFERS);
+            crate::cardledger::swap_chain(&self.device, width, height, format, buffers);
             let copy = self.new_list()?;
             copy.close();
+            SWAP_BUFFERS_NOW.store(buffers, Ordering::Relaxed);
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
@@ -20212,7 +20219,7 @@ impl Host {
                 height,
                 format,
                 color_space: hdr::new_swap_chain(),
-                buffers: BUFFERS,
+                buffers,
                 copy,
                 ahead: Vec::new(),
                 hwnd,

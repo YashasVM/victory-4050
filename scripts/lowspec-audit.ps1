@@ -34,8 +34,8 @@ $rows = for ($i=0; $i -lt $Seconds; $i++) {
         utc=(Get-Date).ToUniversalTime().ToString('o')
         availableBytes=$m.AvailableBytes; committedBytes=$m.CommittedBytes; commitLimit=$m.CommitLimit
         systemPageReadsPerSec=$m.PageReadsPersec; systemPagesInputPerSec=$m.PagesInputPersec
-        workingSetBytes=if($p){$p.WorkingSet64}; privateBytes=if($p){$p.PrivateMemorySize64}
-        processId=if($p){$p.Id}; cpuPercent=$sys.PercentProcessorTime
+        workingSetBytes=$(if($p){$p.WorkingSet64}); privateBytes=$(if($p){$p.PrivateMemorySize64})
+        processId=$(if($p){$p.Id}); cpuPercent=$sys.PercentProcessorTime
     }
     Start-Sleep -Seconds 1
 }

@@ -727,6 +727,11 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     code
 }
 
+fn movie_started(previous: &AtomicBool, video: bool) -> bool {
+    let was_video = previous.swap(video, Relaxed);
+    video && !was_video
+}
+
 /// Into `list` (the last list before our Present, on the same queue): with a
 /// fresh upscaling, the frame's prepare dispatch from its depth and motion
 /// vectors, and the frame's configuration (frame generation on or off), for
@@ -737,10 +742,9 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// without the interface. Otherwise (Series X) that is the copy taken in front
 /// of the title's interface composite. FidelityFX tells the interface (and our
 /// panel and menu, drawn after) from the scene by it and does not move it with
-/// the scene. A movie class is still taken and logged at the title's Present,
-/// but FSR 3 is deliberately not gated on it: retiring the context at every
-/// cutscene and re-arming it later cost frames and often left generation off
-/// for the rest of the run. The letterbox borders are accepted for now.
+/// the scene. Movie presents hold off frame generation. On entering a movie,
+/// the context is retired so the swap chain cannot show a generated frame
+/// from the last game frame over the movie's letterbox borders.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     device: &ID3D12Device,
@@ -750,10 +754,8 @@ pub(crate) fn before_present(
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
-    _video: bool,
+    video: bool,
 ) {
-    // Always generate: no movie retire, no held-off presents.
-    let video = false;
     if !SWAP_CHAIN.load(Acquire) {
         return;
     }
@@ -780,10 +782,10 @@ pub(crate) fn before_present(
         // SAFETY: a live texture.
         unsafe { t.GetDesc() }.Format
     });
-    let was_video = LAST_VIDEO.swap(video, Relaxed);
+    let entered_movie = movie_started(&LAST_VIDEO, video);
     let mut guard = live();
     let Some(live) = guard.as_mut() else { return };
-    if video && !was_video && live.framegen.is_some() {
+    if entered_movie && live.framegen.is_some() {
         // Everything sent so far has run before the swap chain is told to
         // stop calling the old context; the first movie frame is then shown
         // without a generated frame from the game frame before it.
@@ -1189,6 +1191,16 @@ pub(crate) fn line_counts() -> Option<(u64, u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_starts_once_until_gameplay_returns() {
+        let previous = AtomicBool::new(false);
+        assert!(!movie_started(&previous, false));
+        assert!(movie_started(&previous, true));
+        assert!(!movie_started(&previous, true));
+        assert!(!movie_started(&previous, false));
+        assert!(movie_started(&previous, true));
+    }
 
     #[test]
     fn unset_view_scale_uses_the_fidelityfx_default() {
