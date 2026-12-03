@@ -1762,6 +1762,71 @@ fn count_late(c: &mut [u64; CENSUS], e: &Entry) {
     }
 }
 
+#[inline]
+fn add_census_count(counts: &mut [u64; 3], e: &Entry) {
+    if let Some(k) = entry_census_kind(e) {
+        counts[k] += 1;
+    }
+}
+
+#[inline]
+fn sub_census_count(counts: &mut [u64; 3], e: &Entry) {
+    if let Some(k) = entry_census_kind(e) {
+        counts[k] -= 1;
+    }
+}
+
+#[inline]
+fn update_census_counts(counts: &mut [u64; 3], old_kind: Option<usize>, new_kind: Option<usize>) {
+    if old_kind != new_kind {
+        if let Some(k) = old_kind {
+            counts[k] -= 1;
+        }
+        if let Some(k) = new_kind {
+            counts[k] += 1;
+        }
+    }
+}
+
+#[inline]
+fn push_due_entry(
+    e: &Entry,
+    frame: u64,
+    bench: bool,
+    checked_map: &FastMap<u32, Checked>,
+    due: &mut Due,
+    c: &mut [u64; CENSUS],
+) {
+    let mapped = e.flags & FLAG_MAPPED != 0;
+    let again = e.flags & FLAG_CHECKED != 0;
+    c[1] += 1;
+    if !again {
+        c[4] = c[4].max(frame.saturating_sub(e.written));
+    }
+    if bench {
+        count_late(c, e);
+    }
+    if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
+        // (Only these can wait for a look again: `recheck` leaves a look,
+        // `partly` some bytes mapped; and slots given up as streamed out go
+        // first when they come back.)
+        let checked_pos = if again {
+            if let Some(&checked) = checked_map.get(&e.index) {
+                let pos = due.checked.len() as u32;
+                due.checked.push(checked);
+                pos
+            } else {
+                NO_CHECKED
+            }
+        } else {
+            NO_CHECKED
+        };
+        due.again.push((e.index, e.write, checked_pos));
+    } else {
+        due.fresh.push((e.index, e.write));
+    }
+}
+
 /// Per-`due`-frame bucketed storage for [`TextureQueue`] when
 /// `DARNER_DUE_INDEX=1`. Keeps 32-byte [`Entry`] values contiguous inside
 /// each `due` frame bucket, with O(1) slot lookup and swap-remove via
@@ -1782,16 +1847,12 @@ impl DueBuckets {
 
     #[inline]
     fn add_count(&mut self, e: &Entry) {
-        if let Some(k) = entry_census_kind(e) {
-            self.counts[k] += 1;
-        }
+        add_census_count(&mut self.counts, e);
     }
 
     #[inline]
     fn sub_count(&mut self, e: &Entry) {
-        if let Some(k) = entry_census_kind(e) {
-            self.counts[k] -= 1;
-        }
+        sub_census_count(&mut self.counts, e);
     }
 
     fn recycle_bucket(&mut self, mut bucket: Vec<Entry>) {
@@ -1897,14 +1958,7 @@ impl DueBuckets {
             f(e);
             (old_kind, entry_census_kind(e), e.due)
         };
-        if old_kind != new_kind {
-            if let Some(k) = old_kind {
-                self.counts[k] -= 1;
-            }
-            if let Some(k) = new_kind {
-                self.counts[k] += 1;
-            }
-        }
+        update_census_counts(&mut self.counts, old_kind, new_kind);
         if new_due != old_due {
             let moved = self.remove_from_due(old_due, pos);
             self.push_into_due(new_due, moved);
@@ -1922,36 +1976,9 @@ impl DueBuckets {
         mut sampled_wake: impl FnMut(u32) -> bool,
     ) -> [u64; CENSUS] {
         let mut c = [self.len as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2], 0, 0, 0];
-        let mut push_entry = |e: &Entry| {
-            let mapped = e.flags & FLAG_MAPPED != 0;
-            let again = e.flags & FLAG_CHECKED != 0;
-            c[1] += 1;
-            if !again {
-                c[4] = c[4].max(frame.saturating_sub(e.written));
-            }
-            if bench {
-                count_late(&mut c, e);
-            }
-            if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
-                let checked_pos = if again {
-                    if let Some(&checked) = checked_map.get(&e.index) {
-                        let pos = due.checked.len() as u32;
-                        due.checked.push(checked);
-                        pos
-                    } else {
-                        NO_CHECKED
-                    }
-                } else {
-                    NO_CHECKED
-                };
-                due.again.push((e.index, e.write, checked_pos));
-            } else {
-                due.fresh.push((e.index, e.write));
-            }
-        };
         for (_, bucket) in self.by_due.range(..=frame) {
             for e in bucket {
-                push_entry(e);
+                push_due_entry(e, frame, bench, checked_map, due, &mut c);
             }
         }
         // Wake held slots with `e.due > frame` that a shader sampled recently.
@@ -1965,7 +1992,7 @@ impl DueBuckets {
                 && e.due > frame
             {
                 if sampled_wake(index) {
-                    push_entry(e);
+                    push_due_entry(e, frame, bench, checked_map, due, &mut c);
                 } else {
                     held_now += 1;
                 }
@@ -2020,6 +2047,9 @@ pub(crate) struct TextureQueue {
     /// `entries[pos].index == index` (used when `due_buckets` is `None`).
     entries: Vec<Entry>,
     by_slot: FastMap<u32, u32>,
+    /// O(1)-maintained global census counters `[c[2], c[3], c[5]]` for the
+    /// default flat storage (`due_buckets` maintains its own `counts`).
+    counts: [u64; 3],
     /// Opt-in per-`due`-frame indexed storage (`DARNER_DUE_INDEX=1`).
     due_buckets: Option<DueBuckets>,
     /// Cold metadata for slots uploaded whole and waiting for a look again;
@@ -2088,16 +2118,18 @@ impl TextureQueue {
         }
         if let Some(&pos) = self.by_slot.get(&index) {
             let slot = &mut self.entries[pos as usize];
-            let old_flags = slot.flags;
-            *slot = entry;
-            if old_flags & FLAG_CHECKED != 0 {
+            let old = std::mem::replace(slot, entry);
+            sub_census_count(&mut self.counts, &old);
+            add_census_count(&mut self.counts, &entry);
+            if old.flags & FLAG_CHECKED != 0 {
                 self.checked.remove(&index);
             }
-            if old_flags & FLAG_MAPPED != 0 {
+            if old.flags & FLAG_MAPPED != 0 {
                 self.mapped.remove(&index);
             }
         } else {
             let pos = self.entries.len() as u32;
+            add_census_count(&mut self.counts, &entry);
             self.entries.push(entry);
             self.by_slot.insert(index, pos);
         }
@@ -2116,6 +2148,7 @@ impl TextureQueue {
             };
             let removed = self.entries.swap_remove(pos as usize);
             debug_assert_eq!(removed.index, index);
+            sub_census_count(&mut self.counts, &removed);
             if let Some(moved) = self.entries.get(pos as usize) {
                 self.by_slot.insert(moved.index, pos);
             }
@@ -2193,55 +2226,32 @@ impl TextureQueue {
         if let Some(buckets) = &self.due_buckets {
             return buckets.collect_due_and_census(frame, &self.checked, &self.held, due, bench, sampled_wake);
         }
-        let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0];
-        // Held slots taken early for having been sampled lately: due, so
-        // not in c[8].
-        let mut woken = 0;
+        let mut c = [self.entries.len() as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2], 0, 0, 0];
         for e in &self.entries {
-            let mapped = e.flags & FLAG_MAPPED != 0;
-            let again = e.flags & FLAG_CHECKED != 0;
-            if mapped {
-                c[3] += 1;
-            } else if again {
-                c[5] += 1;
-            } else if e.looks > 0 {
-                c[2] += 1;
-            }
-            let wake = e.due > frame
-                && self.held.get(&e.index) == Some(&e.write)
-                && sampled_wake(e.index);
-            if e.due <= frame || wake {
-                c[1] += 1;
-                if !again {
-                    c[4] = c[4].max(frame.saturating_sub(e.written));
-                }
-                if bench {
-                    count_late(&mut c, e);
-                    woken += u64::from(wake);
-                }
-                if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
-                    // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped; and slots
-                    // given up as streamed out go first when they come back.)
-                    let checked_pos = if again {
-                        if let Some(&checked) = self.checked.get(&e.index) {
-                            let pos = due.checked.len() as u32;
-                            due.checked.push(checked);
-                            pos
-                        } else {
-                            NO_CHECKED
-                        }
-                    } else {
-                        NO_CHECKED
-                    };
-                    due.again.push((e.index, e.write, checked_pos));
-                } else {
-                    due.fresh.push((e.index, e.write));
-                }
+            if e.due <= frame {
+                push_due_entry(e, frame, bench, &self.checked, due, &mut c);
             }
         }
-        if bench {
-            c[8] = self.held_now(frame).saturating_sub(woken);
+        // Wake held slots with `e.due > frame` that a shader sampled recently,
+        // and count those still held for `c[8]` in one pass over `self.held`
+        // rather than probing `self.held` for every non-due entry.
+        if !self.held.is_empty() {
+            let mut held_now = 0;
+            for (&index, &write) in &self.held {
+                if let Some(e) = self.entry(index)
+                    && e.write == write
+                    && e.due > frame
+                {
+                    if sampled_wake(index) {
+                        push_due_entry(e, frame, bench, &self.checked, due, &mut c);
+                    } else if bench {
+                        held_now += 1;
+                    }
+                }
+            }
+            if bench {
+                c[8] = held_now;
+            }
         }
         c
     }
@@ -2365,17 +2375,29 @@ impl Due {
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         let rechecks = if crate::resource::tex_residency_two() { recheck_share(max) } else { 0 };
-        self.ordered_with(max, rechecks, |index| crate::sampled::sampled_lately(index, 60) == Some(true))
+        let hot = darner_shader::emit::sampled_marks_on()
+            .then_some(|index| crate::sampled::sampled_lately(index, 60) == Some(true));
+        self.ordered_with_hot(max, rechecks, hot)
     }
 
     /// `rechecks`: of the rechecks due ([`FLAG_CHECKED`]), at most that many,
     /// the longest due first, go before everything else (texture residency
     /// mode 2, [`recheck_share`]); 0: none apart.
+    #[cfg(test)]
     fn ordered_with(
         self,
         max: usize,
         rechecks: usize,
-        mut hot_slot: impl FnMut(u32) -> bool,
+        hot_slot: impl FnMut(u32) -> bool,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_with_hot(max, rechecks, Some(hot_slot))
+    }
+
+    fn ordered_with_hot<F: FnMut(u32) -> bool>(
+        self,
+        max: usize,
+        rechecks: usize,
+        hot_slot: Option<F>,
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
@@ -2392,8 +2414,15 @@ impl Due {
         // the longer at every pass while the title's threads wait for it.
         let rechecks = rechecks.min(max);
         if rechecks > 0 && again.iter().any(|e| e.2 != NO_CHECKED) {
-            let (mut checks, rest): (Vec<_>, Vec<_>) = again.into_iter().partition(|e| e.2 != NO_CHECKED);
-            again = rest;
+            let mut checks = Vec::new();
+            again.retain(|&e| {
+                if e.2 != NO_CHECKED {
+                    checks.push(e);
+                    false
+                } else {
+                    true
+                }
+            });
             if checks.len() > rechecks {
                 checks.select_nth_unstable_by_key(rechecks, |e| e.1);
                 again.extend(checks.drain(rechecks..));
@@ -2408,32 +2437,36 @@ impl Due {
         // Missing or un-uploaded textures that shaders sampled recently go
         // first so speculative fingerprint rechecks (`FLAG_CHECKED`) never
         // starve visible scene textures out of a time-bounded pass.
-        let mut hot = Vec::new();
-        fresh.retain(|&(index, write)| {
-            if hot_slot(index) {
-                hot.push((index, write));
-                false
-            } else {
-                true
+        if order.len() < max
+            && let Some(mut hot_slot) = hot_slot
+        {
+            let mut hot = Vec::new();
+            fresh.retain(|&(index, write)| {
+                if hot_slot(index) {
+                    hot.push((index, write));
+                    false
+                } else {
+                    true
+                }
+            });
+            again.retain(|&(index, write, checked_pos)| {
+                if checked_pos == NO_CHECKED && hot_slot(index) {
+                    hot.push((index, write));
+                    false
+                } else {
+                    true
+                }
+            });
+            if !hot.is_empty() {
+                let room = max - order.len();
+                if hot.len() > room {
+                    hot.select_nth_unstable_by_key(room, |e| std::cmp::Reverse(e.1));
+                    hot.truncate(room);
+                }
+                hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                order.extend(hot);
+                known.resize(order.len(), None);
             }
-        });
-        again.retain(|&(index, write, checked_pos)| {
-            if checked_pos == NO_CHECKED && hot_slot(index) {
-                hot.push((index, write));
-                false
-            } else {
-                true
-            }
-        });
-        if !hot.is_empty() {
-            let room = max - order.len();
-            if hot.len() > room {
-                hot.select_nth_unstable_by_key(room, |e| std::cmp::Reverse(e.1));
-                hot.truncate(room);
-            }
-            hot.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            order.extend(hot);
-            known.resize(order.len(), None);
         }
 
         let need = max - order.len();
@@ -2507,7 +2540,11 @@ impl TextureQueue {
         let Some(pos) = self.same_pos(index, write) else {
             return false;
         };
-        f(&mut self.entries[pos]);
+        let e = &mut self.entries[pos];
+        let old_kind = entry_census_kind(e);
+        f(e);
+        let new_kind = entry_census_kind(e);
+        update_census_counts(&mut self.counts, old_kind, new_kind);
         true
     }
 
@@ -2686,23 +2723,14 @@ impl TextureQueue {
             }
             return c;
         }
-        let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut c = [self.entries.len() as u64, 0, self.counts[0], self.counts[1], 0, self.counts[2], 0, 0, 0];
         if bench {
             c[8] = self.held_now(frame);
         }
         for e in &self.entries {
-            let mapped = e.flags & FLAG_MAPPED != 0;
-            let again = e.flags & FLAG_CHECKED != 0;
-            if mapped {
-                c[3] += 1;
-            } else if again {
-                c[5] += 1;
-            } else if e.looks > 0 {
-                c[2] += 1;
-            }
             if e.due <= frame {
                 c[1] += 1;
-                if !again {
+                if e.flags & FLAG_CHECKED == 0 {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
                 }
                 if bench {
@@ -12318,6 +12346,81 @@ void main() {
         assert_eq!(order.iter().map(|e| e.0).collect::<Vec<_>>(), vec![20]);
         assert_eq!(recheck_share(4096), 256);
         assert_eq!(recheck_share(64), 4);
+    }
+
+    /// Verifies that flat `TextureQueue::counts`, separate `held` wakeup/counting,
+    /// and `Due::ordered_with_hot(..., None)` match a full-scan reference and
+    /// `Some(|_| false)` across mixed transitions and `max`/`rechecks` combinations.
+    #[test]
+    fn flat_queue_counts_held_pass_and_cold_hot_skip_match_reference() {
+        let mut q = TextureQueue::with_marks_and_index(std::sync::Arc::new(QueueMarks::new(64)), false);
+        let check_counts = |q: &TextureQueue| {
+            let mut want = [0u64; 3];
+            for e in &q.entries {
+                if let Some(k) = entry_census_kind(e) {
+                    want[k] += 1;
+                }
+            }
+            assert_eq!(q.counts, want);
+        };
+
+        // Populate fresh, waiting (`looks > 0`), partial (`FLAG_MAPPED`), and
+        // recheck (`FLAG_CHECKED`) entries, plus held slots in various states.
+        for s in 1..=12u32 {
+            q.written(s, u64::from(s), 10, false);
+        }
+        check_counts(&q);
+
+        let w2 = q.entry(2).unwrap().write;
+        q.later(2, w2, 10, 8);
+        let w3 = q.entry(3).unwrap().write;
+        q.partly(3, w3, 10, 4096);
+        let w4 = q.entry(4).unwrap().write;
+        q.recheck(4, w4, 10, (0x4000, 4096), 0x11, 1, 5);
+        let w5 = q.entry(5).unwrap().write;
+        q.recheck(5, w5, 10, (0x5000, 4096), 0x22, 1, 5);
+        // Overwrite a partial slot and transition another through recheck -> later -> done.
+        q.written(3, 12, 10, false);
+        let w6 = q.entry(6).unwrap().write;
+        q.recheck(6, w6, 10, (0x6000, 4096), 0x33, 1, 5);
+        q.later(6, w6, 10, 8);
+        q.done(7, q.entry(7).unwrap().write);
+        check_counts(&q);
+
+        // Held slots: 8 woken, 9 still held, 10 stale hold overwritten with future due,
+        // 11 held with due <= frame (already due, not counted as held_now).
+        let w8 = q.entry(8).unwrap().write;
+        q.hold(8, w8, 100);
+        let w9 = q.entry(9).unwrap().write;
+        q.hold(9, w9, 100);
+        let w10 = q.entry(10).unwrap().write;
+        q.hold(10, w10, 100);
+        q.written(10, 11, 100, false);
+        let w11 = q.entry(11).unwrap().write;
+        q.hold(11, w11, 10);
+        check_counts(&q);
+
+        for bench in [false, true] {
+            let mut due_wake = Due::default();
+            let c_wake = q.collect_due_and_census_with(20, &mut due_wake, bench, |s| s == 8);
+            assert_eq!(c_wake[0], q.entries.len() as u64);
+            assert_eq!([c_wake[2], c_wake[3], c_wake[5]], q.counts);
+            assert_eq!(c_wake[8], u64::from(bench), "slot 9 alone is held_now when bench={bench}");
+
+            for max in 0..=14usize {
+                for rechecks in 0..=4usize {
+                    let mut d1 = Due::default();
+                    let mut d2 = Due::default();
+                    let _ = q.collect_due_and_census_with(20, &mut d1, bench, |s| s == 8);
+                    let _ = q.collect_due_and_census_with(20, &mut d2, bench, |s| s == 8);
+                    assert_eq!(
+                        d1.ordered_with_hot(max, rechecks, None::<fn(u32) -> bool>),
+                        d2.ordered_with(max, rechecks, |_| false),
+                        "ordered_with_hot(None) mismatch at max={max} rechecks={rechecks}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
