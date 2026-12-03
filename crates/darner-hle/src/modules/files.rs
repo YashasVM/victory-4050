@@ -1251,9 +1251,38 @@ fn bounced_read(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
     let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
     let get_result = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32);
+    let (event, private_event) = if overlapped.is_null() {
+        (0, None)
+    } else {
+        // SAFETY: the title's OVERLAPPED has hEvent at offset 24.
+        let event = unsafe { overlapped.cast::<u64>().add(3).read_unaligned() };
+        // Use a private event to wait on this chunk even when other reads share the file.
+        // SAFETY: an unnamed manual-reset event with default security attributes.
+        let private = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if private.is_null() {
+            return 0;
+        }
+        // SAFETY: the call above gave us ownership of this handle.
+        let private = unsafe { OwnedHandle::from_raw_handle(private) };
+        let handle = (event & !1) as *mut c_void;
+        // SAFETY: the title supplies the event handle, whose low bit is a notification flag.
+        if !handle.is_null() && unsafe { ResetEvent(handle) } == 0 {
+            // SAFETY: preserve the reset error across closing the private handle.
+            unsafe {
+                let error = GetLastError();
+                drop(private);
+                SetLastError(error);
+            }
+            return 0;
+        }
+        (event, Some(private))
+    };
+    let wait_event = private_event.as_ref().map_or(0, |h| h.as_raw_handle() as u64 | (event & 1));
     const CHUNK: usize = 8 << 20;
     let mut tmp = vec![0u8; CHUNK.min(len as usize)];
     let mut offset = overlapped_offset(overlapped);
@@ -1261,8 +1290,8 @@ fn bounced_read(
     while total < len {
         let want = ((len - total) as usize).min(CHUNK) as u32;
         let mut got: u32 = 0;
-        // OVERLAPPED: Internal, InternalHigh, Offset and OffsetHigh, hEvent (none: the handle).
-        let mut ov: [u64; 4] = [0, 0, offset, 0];
+        // OVERLAPPED: Internal, InternalHigh, Offset and OffsetHigh, hEvent.
+        let mut ov: [u64; 4] = [0, 0, offset, wait_event];
         let ov_ptr: *mut c_void = if overlapped.is_null() {
             std::ptr::null_mut()
         } else {
@@ -1270,7 +1299,8 @@ fn bounced_read(
         };
         let mut ok = host_read(file, tmp.as_mut_ptr(), want, &mut got, ov_ptr);
         // SAFETY: plain call.
-        if ok == 0 && !ov_ptr.is_null() && unsafe { GetLastError() } == ERROR_IO_PENDING {
+        let pending = ok == 0 && !ov_ptr.is_null() && unsafe { GetLastError() } == ERROR_IO_PENDING;
+        if pending {
             ok = get_result(file, ov_ptr, &mut got, 1);
         }
         if ok == 0 {
@@ -1279,6 +1309,10 @@ fn bounced_read(
             if total > 0 {
                 break;
             }
+            if pending {
+                finish_bounced_read(overlapped, event, ov[0], 0);
+            }
+            drop(private_event);
             // SAFETY: plain call.
             unsafe { SetLastError(error) };
             return 0;
@@ -1302,16 +1336,23 @@ fn bounced_read(
         unsafe { *read = total };
     }
     if !overlapped.is_null() {
-        // The title's OVERLAPPED says it is done, with how much.
-        // SAFETY: its Internal (status) and InternalHigh (bytes).
-        unsafe {
-            (overlapped as *mut u64).write_unaligned(0);
-            (overlapped as *mut u64)
-                .add(1)
-                .write_unaligned(u64::from(total));
-        }
+        finish_bounced_read(overlapped, event, 0, total);
     }
     1
+}
+
+/// Publish completion after the bounced bytes and byte count are visible to the caller.
+fn finish_bounced_read(overlapped: *mut c_void, event: u64, status: u64, total: u32) {
+    use windows_sys::Win32::System::Threading::SetEvent;
+    let handle = (event & !1) as *mut c_void;
+    // SAFETY: the title's OVERLAPPED and its event handle, with the notification flag cleared.
+    unsafe {
+        overlapped.cast::<u64>().write_unaligned(status);
+        overlapped.cast::<u64>().add(1).write_unaligned(u64::from(total));
+        if !handle.is_null() {
+            SetEvent(handle);
+        }
+    }
 }
 
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
@@ -1658,6 +1699,48 @@ mod tests {
         let handle = file.as_raw_handle().cast();
         assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);
         assert_eq!((&out, n), (b"0123456789", 10));
+    }
+
+    #[test]
+    fn bounced_read_signals_the_callers_overlapped_event() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let bytes: Vec<u8> = (0..65_537).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&path)
+            .unwrap();
+        // SAFETY: an unnamed, initially nonsignaled manual-reset event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        // SAFETY: the call above gave us ownership of this handle.
+        let _event = unsafe { OwnedHandle::from_raw_handle(event) };
+        for tag in [0, 1] {
+            // SAFETY: the live event, polled without blocking.
+            assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+            let mut ov = [usize::MAX as u64, 0, 1, event as u64 | tag];
+            let mut out = vec![0u8; 0x10000];
+            let mut read = 0;
+            assert_ne!(
+                bounced_read(file.as_raw_handle(), out.as_mut_ptr(), out.len() as u32, &mut read, ov.as_mut_ptr().cast()),
+                0
+            );
+            // SAFETY: the live event, polled without blocking.
+            assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+            assert_eq!(out, bytes[1..]);
+            assert_eq!(read, 0x10000);
+            assert_eq!(ov, [0, 0x10000, 1, event as u64 | tag]);
+            // SAFETY: the live manual-reset event.
+            assert_ne!(unsafe { ResetEvent(event) }, 0);
+        }
     }
 
     #[test]

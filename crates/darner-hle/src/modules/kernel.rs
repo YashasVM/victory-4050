@@ -964,7 +964,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// How the title's thread affinities are applied (`DARNER_TITLE_AFFINITY`):
 /// `fast` (the default) maps the title's processor numbers onto the host's
 /// fastest processors first, `free` leaves the title's threads to the host's
-/// scheduler, `keep` applies them as asked.
+/// scheduler, `keep` applies the host processor numbers as asked. On a
+/// single-group host, requests are limited to the process's allowed mask.
 ///
 /// The title pins its threads by processor number, as on the console's eight
 /// cores that are all alike: its busiest workers (at "highest") to 0-7, one
@@ -1145,6 +1146,7 @@ fn place_again(switch: &str, spread: bool) {
     let Some((order, fast)) = fast_first() else {
         return;
     };
+    let allowed = single_group_process_mask();
     let asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
     let mut placed = 0;
     for &(_, thread, mask) in asked.iter() {
@@ -1152,7 +1154,7 @@ fn place_again(switch: &str, spread: bool) {
         if mapped == 0 {
             continue;
         }
-        let affinity = GROUP_AFFINITY { Mask: mapped, Group: 0, Reserved: [0; 3] };
+        let affinity = GROUP_AFFINITY { Mask: clamp_affinity(mapped, allowed), Group: 0, Reserved: [0; 3] };
         // SAFETY: our duplicate of a title thread's handle, and an affinity of ours.
         placed += usize::from(unsafe { host_set(thread as _, &affinity, std::ptr::null_mut()) } != 0);
     }
@@ -1203,6 +1205,46 @@ fn remap_mask(mask: usize, order: &[u8]) -> usize {
     out
 }
 
+/// The process's allowed processors on a single-group host. On multi-group
+/// hosts the process mask could describe a different group from the request.
+#[cfg(windows)]
+fn single_group_process_mask() -> usize {
+    use windows_sys::Win32::System::Threading::{
+        GetActiveProcessorGroupCount, GetCurrentProcess, GetProcessAffinityMask,
+    };
+    let (mut process, mut system) = (0, 0);
+    // SAFETY: the current process pseudo-handle and two writable masks.
+    unsafe {
+        if GetActiveProcessorGroupCount() == 1
+            && GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) != 0
+        {
+            return process;
+        }
+    }
+    0
+}
+
+/// A title processor with no allowed host equivalent can run anywhere the
+/// process can. A zero request and an unknown process mask go to Win32 as-is.
+#[cfg(windows)]
+fn clamp_affinity(requested: usize, allowed: usize) -> usize {
+    let mapped = requested & allowed;
+    if requested == 0 || allowed == 0 {
+        requested
+    } else if mapped == 0 {
+        allowed
+    } else {
+        mapped
+    }
+}
+
+#[cfg(windows)]
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    let mask = clamp_affinity(mask, single_group_process_mask());
+    // SAFETY: Win32 validates the thread handle and mask.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) }
+}
+
 /// [`title_affinity`].
 #[cfg(windows)]
 pub extern "system" fn SetThreadGroupAffinity(
@@ -1214,7 +1256,7 @@ pub extern "system" fn SetThreadGroupAffinity(
         GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
     };
     let mode = title_affinity();
-    if affinity.is_null() || mode == TitleAffinity::Keep {
+    if affinity.is_null() {
         // SAFETY: the title's arguments, as given.
         return unsafe { host_set(thread, affinity, previous) };
     }
@@ -1229,30 +1271,35 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a valid affinity to read.
     let mut asked = unsafe { *affinity };
-    if asked.Group == 0
+    let requested = asked.Mask;
+    let allowed = if asked.Group == 0 { single_group_process_mask() } else { 0 };
+    let mapped = if asked.Group == 0
+        && mode == TitleAffinity::Fast
         && let Some((order, fast)) = fast_first()
     {
-        let mapped = if title_slow_spread() {
-            spread_mask(asked.Mask, order, fast)
+        Some(if title_slow_spread() {
+            spread_mask(requested, order, fast)
         } else {
-            remap_mask(asked.Mask, order)
-        };
+            remap_mask(requested, order)
+        })
+    } else {
+        None
+    };
+    asked.Mask = clamp_affinity(mapped.filter(|&mask| mask != 0).unwrap_or(requested), allowed);
+    if mapped.is_some() {
         static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if said.len() < 64 && !said.contains(&asked.Mask) {
-            said.push(asked.Mask);
+        if said.len() < 64 && !said.contains(&requested) {
+            said.push(requested);
             tracing::info!(
-                asked = format_args!("{:#x}", asked.Mask),
-                given = format_args!("{mapped:#x}"),
+                asked = format_args!("{requested:#x}"),
+                given = format_args!("{:#x}", asked.Mask),
                 "a title thread asks for these processors (logged once per mask)"
             );
         }
         drop(said);
         #[cfg(any(feature = "ab", feature = "diagnostics"))]
-        note_asked_processors(thread, asked.Mask);
-        if mapped != 0 {
-            asked.Mask = mapped;
-        }
+        note_asked_processors(thread, requested);
     }
     // SAFETY: the title's thread handle and out pointer, our copy of its affinity.
     unsafe { host_set(thread, &asked, previous) }
@@ -1300,6 +1347,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            #[cfg(windows)]
+            hle_export!(SetThreadAffinityMask),
             #[cfg(windows)]
             hle_export!(SetThreadGroupAffinity),
         ],
@@ -1610,6 +1659,36 @@ mod tests {
         assert!(!module.is_null());
         assert_eq!(DisableThreadLibraryCalls(module), 1);
         assert_eq!(DisableThreadLibraryCalls(std::ptr::null_mut()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn title_affinity_is_limited_to_allowed_host_processors() {
+        assert_eq!(clamp_affinity(0x3f00, 0x0fff), 0x0f00);
+        assert_eq!(clamp_affinity(1 << 13, 0x0fff), 0x0fff);
+        assert_eq!(clamp_affinity(0x0fff, 0x0205), 0x0205);
+        assert_eq!(clamp_affinity(0, 0x0fff), 0);
+        assert_eq!(clamp_affinity(0x3f00, 0), 0x3f00);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_affinity_applies_the_process_mask_to_a_thread() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadGroupAffinity};
+
+        let allowed = single_group_process_mask();
+        if allowed == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            // SAFETY: no arguments.
+            let thread = unsafe { GetCurrentThread() };
+            assert_ne!(SetThreadAffinityMask(thread, usize::MAX), 0);
+            let mut affinity = Default::default();
+            // SAFETY: the current thread and a writable affinity structure.
+            assert_ne!(unsafe { GetThreadGroupAffinity(thread, &mut affinity) }, 0);
+            assert_eq!(affinity.Mask, allowed);
+        }).join().unwrap();
     }
 
     /// On a Core Ultra 7 265K (fast cores 0, 1, 6-9, 18, 19) the title's
