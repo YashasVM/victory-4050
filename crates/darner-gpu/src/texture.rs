@@ -880,6 +880,35 @@ fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> 
     })
 }
 
+/// [`digest`] of the `size` bytes of title memory at `memory` (pages not
+/// committed count as zeros, as [`with_title`] sees them).
+///
+/// For planes of at least 64 KiB whose pages are all committed and not
+/// soft-viewed, hashes title memory directly under
+/// [`crate::watch::title_memory_reading_of_now`] instead of copying into the
+/// thread-local read buffer first (`safecopy::copy` + `digest` touched twice
+/// the memory and held `Staging::last` across the extra copy).
+fn digest_title(memory: *const u8, size: usize) -> Digest {
+    const IN_PLACE_MIN: usize = 64 << 10;
+    if size == 0 {
+        return digest(&[]);
+    }
+    let start = memory as usize;
+    if size >= IN_PLACE_MIN && !through_copy() {
+        crate::gpu_owned::ensure_cpu_accessible(start, size);
+        if let Some(_mapped) = crate::watch::title_memory_reading_of_now(start, size)
+            && crate::watch::soft_runs(start, size).is_empty()
+            && committed(memory, size)
+        {
+            // SAFETY: committed memory of `size` bytes, pinned by `_mapped`,
+            // free of soft views, and brought back from GPU ownership above.
+            let bytes = unsafe { std::slice::from_raw_parts(memory, size) };
+            return digest(bytes);
+        }
+    }
+    with_title(memory, size, digest)
+}
+
 /// Staging buffers alive (also those only a list still holds) and their
 /// bytes.
 static STAGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2779,7 +2808,7 @@ impl Staging {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         last.plane_step(frame, || {
             let (at, len) = self.memory();
-            with_title(at as *const u8, len, digest)
+            digest_title(at as *const u8, len)
         })
     }
 
@@ -3946,6 +3975,53 @@ mod title_memory_tests {
                 assert!(bytes[0x5_0000..HEAD].iter().all(|&b| b == 0x5a));
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0));
             });
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// `digest_title`'s in-place fast path for committed spans >= 64 KiB and
+    /// its fallback for smaller or partly committed spans must produce the
+    /// exact same `Digest` as `with_title(..., digest)`.
+    #[test]
+    fn digest_title_matches_with_title_across_sizes_and_partial_pages() {
+        use super::{digest, digest_title};
+        use crate::memcalls::sys::*;
+
+        assert_eq!(digest_title(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0), digest(&[]));
+
+        for size in [12_345usize, 64 << 10, (64 << 10) + 17, 256 << 10] {
+            // SAFETY: private committed allocation owned by this test.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+                assert!(!base.is_null());
+                let slice = std::slice::from_raw_parts_mut(base, size);
+                for (i, b) in slice.iter_mut().enumerate() {
+                    *b = ((i.wrapping_mul(2654435761)) >> 16) as u8;
+                }
+                let expected = with_title(base, size, digest);
+                assert_eq!(expected, digest(slice), "with_title vs slice at size {size}");
+                assert_eq!(digest_title(base, size), expected, "digest_title vs with_title at size {size}");
+                assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+            }
+        }
+
+        // Partly committed reservation >= 64 KiB must fall back cleanly to
+        // `with_title` and treat unmapped pages as zeros.
+        const SPAN: usize = 256 << 10;
+        const HEAD: usize = 128 << 10;
+        // SAFETY: private reservation owned by this test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), SPAN, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(VirtualAlloc(base.cast(), HEAD, MEM_COMMIT, PAGE_READWRITE), base.cast());
+            std::slice::from_raw_parts_mut(base, HEAD)
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, b)| *b = (i as u8).wrapping_mul(31).wrapping_add(7));
+            assert_eq!(digest_title(base, SPAN), with_title(base, SPAN, digest));
+
+            assert_ne!(VirtualFree(base.add(64 << 10).cast(), 16 << 10, MEM_DECOMMIT), 0);
+            assert_eq!(digest_title(base, SPAN), with_title(base, SPAN, digest));
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
