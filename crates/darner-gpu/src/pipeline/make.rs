@@ -677,34 +677,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
-        start(p, REQUESTED);
+        let compute_budget = (p.graphics.is_none() && compute_waits())
+            .then(compute_waits_most)
+            .filter(|budget| !budget.is_zero());
+        start(p, REQUESTED, compute_budget.is_none());
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
             if big_aside(p) {
                 dropped(p, frame);
-            } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-                // Made here, or waited for while a worker makes it: that
-                // worker runs at the title's priority meanwhile ([`boost`]).
-                // (The dispatch's thread waits on the build's lock, and a
-                // worker at the lowest priority behind a title that keeps
-                // every core busy kept it there for seconds.)
-                let began = Instant::now();
-                if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
-                    boost(p, true);
-                }
-                p.make();
-                if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
-                    boost(p, false);
-                }
-                let waited = began.elapsed();
-                if crate::bench::on() {
-                    crate::bench::PIPELINE_WAITS.record(waited, p.made.get().is_some_and(Option::is_some));
-                }
-                compute_spent(frame, waited);
             } else {
-                let frame = crate::frame::current();
-                wait(p, frame);
+                let frame = if let Some(budget) = compute_budget {
+                    wait_compute(p, frame, budget);
+                    frame
+                } else {
+                    let frame = crate::frame::current();
+                    wait(p, frame);
+                    frame
+                };
                 if p.graphics.is_some() && p.made.get().is_none() {
                     p.dropped_draws.fetch_add(1, Ordering::Relaxed);
                 }
@@ -767,7 +757,7 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
     match p.made.get() {
         Some(made) => made.as_ref(),
         None => {
-            start(p, REQUESTED);
+            start(p, REQUESTED, true);
             None
         }
     }
@@ -840,10 +830,13 @@ fn dropped(p: &Arc<Pending>, frame: u64) {
 /// first time took 4.4 s to make on a 16 GB machine; its one dispatch was
 /// dropped after the half second of budget, and the windows of the room
 /// before stayed blended over the whole picture for minutes (run 195).
-/// A wait of seconds once (the pipeline library has it on the next run)
-/// against a picture wrong until the scene ends.
-/// On by default; `DARNER_PIPELINE_COMPUTE_WAIT=0`: within the budget, as
-/// before.
+/// The larger budget gives these dispatches time to get their pipeline from a
+/// worker. In the 4 Dec 2026 RTX 4050 capture, compute waits reached 4.8
+/// and 6.5 s with the 3 s budget. In a cold prologue the watchdog can end
+/// the game after a 30 s stall (#1031, #1428).
+/// The worker can finish its build after the wait ends.
+/// `DARNER_PIPELINE_COMPUTE_WAIT=0` or
+/// `DARNER_PIPELINE_COMPUTE_WAIT_MS=0`: use the ordinary wait budget.
 fn compute_waits_most() -> Duration {
     static MOST: OnceLock<Duration> = OnceLock::new();
     *MOST.get_or_init(|| {
@@ -852,9 +845,67 @@ fn compute_waits_most() -> Duration {
     })
 }
 
-/// The frame [`compute_spent`] counts for, and what its dispatches waited
-/// for their compute pipelines so far.
-static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+/// A frame's compute waits share one budget in wall-clock time. Overlapping
+/// waits use the same deadline so two recording threads can both get their
+/// pipelines during the same window. Disjoint waits spend what remains.
+#[derive(Default)]
+struct ComputeBudget {
+    frame: u64,
+    spent: Duration,
+    active: Option<(Instant, usize)>,
+}
+
+impl ComputeBudget {
+    fn begin(&mut self, frame: u64, now: Instant, budget: Duration, room: Duration) -> Duration {
+        if frame < self.frame {
+            return Duration::ZERO;
+        }
+        if frame > self.frame {
+            *self = Self { frame, ..Self::default() };
+        }
+        let (started, waiting) = self.active.unwrap_or((now, 0));
+        let left = budget
+            .saturating_sub(self.spent)
+            .saturating_sub(now.duration_since(started))
+            .min(room);
+        if !left.is_zero() {
+            self.active = Some((started, waiting + 1));
+        }
+        left
+    }
+
+    /// Returns true when the last waiter has spent the frame's budget.
+    fn finish(&mut self, frame: u64, now: Instant, budget: Duration) -> bool {
+        let Some((started, waiting)) = self.active.as_mut().filter(|_| self.frame == frame) else { return false };
+        *waiting -= 1;
+        if *waiting != 0 {
+            return false;
+        }
+        self.spent = self.spent.saturating_add(now.duration_since(*started)).min(budget);
+        self.active = None;
+        self.spent == budget
+    }
+}
+
+fn wait_compute(p: &Pending, frame: u64, budget: Duration) {
+    static SPENT: Mutex<ComputeBudget> = Mutex::new(ComputeBudget { frame: 0, spent: Duration::ZERO, active: None });
+    if p.made.get().is_some() || p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+        return;
+    }
+    let room = held_room().unwrap_or(Duration::MAX);
+    let (started, left) = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        (started, spent.begin(frame, started, budget, room))
+    };
+    if left.is_zero() {
+        return;
+    }
+    wait_on_worker(p, started, left);
+    if SPENT.lock().unwrap_or_else(|e| e.into_inner()).finish(frame, Instant::now(), budget) {
+        tracing::info!(frame, waited_ms = budget.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
+    }
+}
 
 /// A delayed request or completion must leave a newer frame's budget intact.
 fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Duration> {
@@ -862,30 +913,6 @@ fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Durati
         *spent = (frame, Duration::ZERO);
     }
     (spent.0 == frame).then_some(&mut spent.1)
-}
-
-/// Whether a dispatch of `frame` may still wait for its compute pipeline
-/// until it is made: after completed waits reach [`compute_waits_most`]
-/// (`DARNER_PIPELINE_COMPUTE_WAIT_MS`, 3000), later dispatches use the ordinary
-/// budget. An inline call can still run over the remaining time. On a first
-/// run, with nothing in the pipeline library,
-/// one frame of the prologue met dozens of compute programs and made them
-/// one after the other for over 30 s; the title's own watchdog ends the game
-/// when its frames stop that long (the access violation at
-/// `+0x23cf683`, #1031, #1428).
-fn compute_room(frame: u64) -> bool {
-    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
-}
-
-/// `took` was waited by a dispatch of `frame` for its compute pipeline.
-fn compute_spent(frame: u64, took: Duration) {
-    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(time) = time_for_frame(&mut spent, frame) else { return };
-    *time += took;
-    if *time >= compute_waits_most() && *time - took < compute_waits_most() {
-        tracing::info!(frame, waited_ms = time.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
-    }
 }
 
 fn compute_waits() -> bool {
@@ -1095,7 +1122,7 @@ fn early_start(p: &Arc<Pending>) {
     let screen = p.screen && screens_first() && screen_early();
     if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, if p.scene_input { REQUESTED } else { EARLY });
+        start(p, if p.scene_input { REQUESTED } else { EARLY }, true);
     }
 }
 
@@ -1446,6 +1473,26 @@ fn let_down_with(p: &Pending, kept: &AtomicUsize) {
     }
 }
 
+/// Raise the worker a draw or dispatch is waiting for, and move a build the
+/// workers have yet to claim ahead of requests with no one waiting.
+fn wait_on_worker(p: &Pending, started: Instant, budget: Duration) -> (bool, Duration) {
+    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+        boost(p, true);
+    }
+    if waited_first() && p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.expedited.load(Ordering::Relaxed) {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).expedite(p);
+    }
+    let timed_out = wait_for_pipeline(p, started, budget);
+    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() && !keep_up(p) {
+        boost(p, false);
+    }
+    let elapsed = started.elapsed();
+    if crate::bench::on() {
+        crate::bench::PIPELINE_WAITS.record(elapsed, p.made.get().is_some_and(Option::is_some));
+    }
+    (timed_out, elapsed)
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     wait_capped(p, frame, once_cap(p));
@@ -1490,23 +1537,7 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
         return;
     }
     let started = Instant::now();
-    // A draw waits: the worker making it runs at the title's priority
-    // meanwhile ([`boost`]), and one not begun yet goes before the other
-    // requests ([`Queue::expedite`]).
-    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
-        boost(p, true);
-    }
-    if waited_first() && p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.expedited.load(Ordering::Relaxed) {
-        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).expedite(p);
-    }
-    let timed_out = wait_for_pipeline(p, started, left);
-    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() && !keep_up(p) {
-        boost(p, false);
-    }
-    let elapsed = started.elapsed();
-    if crate::bench::on() {
-        crate::bench::PIPELINE_WAITS.record(elapsed, p.made.get().is_some_and(Option::is_some));
-    }
+    let (timed_out, elapsed) = wait_on_worker(p, started, left);
     let waited = elapsed.min(left);
     let before = p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     if let Some(cap) = once
@@ -1614,15 +1645,13 @@ const MAKING: u8 = 3;
 /// until the library is open, and while the run makes many pipelines afresh.
 /// `DARNER_PIPELINE_SLOW=1`: the limit with a warm library too, as before.
 fn slow_limit() -> usize {
-    static COLD: OnceLock<usize> = OnceLock::new();
-    let cold = *COLD.get_or_init(|| (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1));
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var_os("DARNER_PIPELINE_SLOW") {
         Some(v) if v == "0" => Some(false),
         Some(v) if v == "1" => Some(true),
         _ => None,
     });
-    slow_limit_for(asked, serving(), cold)
+    slow_limit_for(asked, serving(), GENERAL_WORKERS.load(Ordering::Relaxed))
 }
 
 /// Whether a warm library serves this run: it is one an earlier run saved
@@ -1634,13 +1663,12 @@ fn serving() -> bool {
 }
 
 /// [`slow_limit`] for the switch (`Some(false)`: no limit, `Some(true)`: the
-/// limit always), a warm library or not, and the limit of a cold start.
-fn slow_limit_for(asked: Option<bool>, warm: bool, cold: usize) -> usize {
+/// limit always), a warm library or not, and the general workers started.
+fn slow_limit_for(asked: Option<bool>, warm: bool, workers: usize) -> usize {
     match asked {
         Some(false) => usize::MAX,
-        Some(true) => cold,
         None if warm => usize::MAX,
-        None => cold,
+        _ => (workers / 4).max(1),
     }
 }
 
@@ -1667,12 +1695,10 @@ const QUIET: Duration = Duration::from_secs(2);
 /// quarters of them; unset or `=0`: a quarter at all times, as before. Once
 /// the early list runs out, a quarter of the workers can sit on hundreds of
 /// slow ones while the rest idle, and a drive later asks for them all at once.
-fn quiet_slow_limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
-        quiet_limit(std::env::var("DARNER_PIPELINE_SLOW_QUIET").ok().as_deref(), workers, slow_limit())
-    })
+fn quiet_slow_limit(slow: usize) -> usize {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("DARNER_PIPELINE_SLOW_QUIET").ok());
+    quiet_limit(asked.as_deref(), GENERAL_WORKERS.load(Ordering::Relaxed), slow)
 }
 
 fn quiet_limit(asked: Option<&str>, workers: usize, slow: usize) -> usize {
@@ -1754,8 +1780,8 @@ impl Queue {
     }
 
     /// How many slow pipelines may be made at once now.
-    fn slow_cap(&self) -> usize {
-        if self.others_at.is_none_or(|at| at.elapsed() >= QUIET) { quiet_slow_limit() } else { slow_limit() }
+    fn slow_cap(&self, slow: usize, quiet: usize) -> usize {
+        if self.others_at.is_none_or(|at| at.elapsed() >= QUIET) { quiet } else { slow }
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -1932,7 +1958,7 @@ impl Queue {
 /// ahead of the graphics requests, the one the slow list says is made
 /// soonest first (in the order asked among equals). The long ray-tracing
 /// resolves ([`long_compute`]) keep their place in the order asked. With
-/// `DARNER_PIPELINE_COMPUTE_WAIT=0` a dispatch waits only within the frame's
+/// `DARNER_PIPELINE_COMPUTE_WAIT=0` a dispatch uses the ordinary wait
 /// budget, and in a cold run CS_DepthCopy (a full-screen depth copy, 1 ms to
 /// make) waited 245 s behind 7 to 25 s ray-tracing creates while the world
 /// stayed black. Off by default.
@@ -2058,12 +2084,12 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+fn start(p: &Arc<Pending>, priority: u8, allow_inline: bool) {
     if p.queue_state.load(Ordering::Relaxed) >= priority || p.retry_waits() {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if allow_inline && p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
         }
         return;
@@ -2125,12 +2151,13 @@ fn asked_workers() -> usize {
 fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let quiet = quiet_slow_limit() > slow_limit();
-        let cap = if quiet { queue.slow_cap() } else { slow_limit() };
+        let slow = slow_limit();
+        let quiet = quiet_slow_limit(slow);
+        let cap = if quiet > slow { queue.slow_cap(slow, quiet) } else { slow };
         if let Some(p) = queue.pop_in(screens_only, asked_only, cap) {
             return p;
         }
-        if quiet {
+        if quiet > slow {
             // (Woken again after QUIET: the slow list's limit can have risen.)
             queue = AVAILABLE.wait_timeout(queue, QUIET).unwrap_or_else(|e| e.into_inner()).0;
         } else {
@@ -2145,10 +2172,6 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
 /// driver compiles each pipeline on one thread, so after a translator change
 /// thousands of compute pipelines wait on the workers; with a warm library
 /// they sit idle (two thirds, at most 16, before).
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    worker_count_for(asked, processors, false)
-}
-
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
@@ -2157,7 +2180,7 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+/// Starts the workers ([`worker_count_for`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
@@ -2171,12 +2194,10 @@ fn workers() -> bool {
             crate::residency::limited_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
-        GENERAL_WORKERS.store(workers, Ordering::Relaxed);
-        if compute_kept() > 0 {
-            let cap = workers.saturating_sub(compute_kept()).max(1);
-            tracing::info!(cap, "workers for compute pipelines no draw asked for (DARNER_COMPUTE_KEEP)");
-            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
-        }
+        // Workers enter next() under this lock, with the size of the general
+        // pool known before any of them consults the scheduling caps.
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut general = 0;
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens + asked_workers() {
             let screens_only = (workers..workers + screens).contains(&i);
@@ -2266,8 +2287,16 @@ fn workers() -> bool {
                 tracing::warn!(error = %e, "no pipeline worker");
             } else {
                 running = true;
+                general += usize::from(i < workers);
             }
         }
+        GENERAL_WORKERS.store(general, Ordering::Relaxed);
+        if compute_kept() > 0 {
+            let cap = general.saturating_sub(compute_kept()).max(1);
+            tracing::info!(cap, "workers for compute pipelines no draw asked for (DARNER_COMPUTE_KEEP)");
+            queue.early_compute_cap = cap;
+        }
+        drop(queue);
         if let Some(every) = save_timer() {
             tracing::info!(secs = every.as_secs(), "pipeline library also saved on a timer");
             let saver = std::thread::Builder::new().name("darner-pipelines-save".into()).spawn(move || loop {
@@ -2350,10 +2379,10 @@ mod tests {
     /// forced on (`DARNER_PIPELINE_SLOW=1`).
     #[test]
     fn the_slow_limit_is_lifted_with_a_warm_library() {
-        assert_eq!(slow_limit_for(None, false, 3), 3, "cold: a quarter of the workers");
-        assert_eq!(slow_limit_for(None, true, 3), usize::MAX, "warm: no limit");
-        assert_eq!(slow_limit_for(Some(true), true, 3), 3, "DARNER_PIPELINE_SLOW=1: as before");
-        assert_eq!(slow_limit_for(Some(false), false, 3), usize::MAX, "DARNER_PIPELINE_SLOW=0: none");
+        assert_eq!(slow_limit_for(None, false, 12), 3, "cold: a quarter of the workers");
+        assert_eq!(slow_limit_for(None, true, 12), usize::MAX, "warm: no limit");
+        assert_eq!(slow_limit_for(Some(true), true, 12), 3, "DARNER_PIPELINE_SLOW=1: as before");
+        assert_eq!(slow_limit_for(Some(false), false, 12), usize::MAX, "DARNER_PIPELINE_SLOW=0: none");
         let new = || Arc::new(Pending::new(Vec::new(), None));
         let (a, b) = (new(), new());
         let mut queue = Queue::new();
@@ -2427,28 +2456,86 @@ mod tests {
     }
 
     #[test]
-    fn compute_budget_ignores_older_frames() {
-        let mut spent = (u64::MAX, Duration::ZERO);
-        assert_eq!(time_for_frame(&mut spent, 41).copied(), Some(Duration::ZERO));
-        let exhausted = Duration::from_secs(3);
-        *time_for_frame(&mut spent, 42).unwrap() = exhausted;
-        assert!(time_for_frame(&mut spent, 41).is_none());
-        assert_eq!(time_for_frame(&mut spent, 42).copied(), Some(exhausted));
-        assert_eq!(time_for_frame(&mut spent, 43).copied(), Some(Duration::ZERO));
+    fn overlapping_compute_waits_share_the_same_deadline() {
+        let mut spent = ComputeBudget::default();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let budget = ms(30);
+        let room = Duration::MAX;
+        assert_eq!(spent.begin(41, start, budget, room), budget);
+        assert_eq!(spent.begin(41, start + ms(5), budget, room), ms(25));
+        assert!(!spent.finish(41, start + ms(10), budget));
+        assert!(!spent.finish(41, start + ms(15), budget));
+        assert_eq!(spent.begin(41, start + ms(20), budget, room), ms(15));
+        assert_eq!(spent.begin(41, start + ms(35), budget, room), Duration::ZERO);
+        assert!(spent.finish(41, start + ms(35), budget));
+        assert_eq!(spent.begin(41, start + ms(36), budget, room), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_late_compute_wait_does_not_charge_a_newer_frame() {
+        let mut spent = ComputeBudget::default();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let budget = ms(30);
+        assert_eq!(spent.begin(41, start, budget, Duration::MAX), budget);
+        assert_eq!(spent.begin(42, start + ms(5), budget, ms(10)), ms(10));
+        assert!(!spent.finish(41, start + ms(10), budget));
+        assert_eq!(spent.begin(41, start + ms(10), budget, Duration::MAX), Duration::ZERO);
+        assert!(!spent.finish(42, start + ms(15), budget));
+        assert_eq!(spent.begin(42, start + ms(20), budget, Duration::MAX), ms(20));
+    }
+
+    #[test]
+    fn a_dispatch_wait_ends_while_its_worker_is_still_building() {
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let (building, started) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                p.make_with(move |_| {
+                    building.send(()).unwrap();
+                    let _ = blocked.recv_timeout(Duration::from_secs(5));
+                    None
+                });
+            });
+            started.recv().unwrap();
+            let (timed_out, _) = wait_on_worker(&p, Instant::now(), Duration::from_millis(20));
+            let still_building = p.made.get().is_none();
+            let _ = release.send(());
+            worker.join().unwrap();
+            assert!(timed_out && still_building);
+        });
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(p.waiters.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 18);
-        assert_eq!(worker_count(None, 32), 24);
-        assert_eq!(worker_count(None, 64), 24);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
+        assert_eq!(worker_count_for(None, 1, false), 2);
+        assert_eq!(worker_count_for(None, 24, false), 18);
+        assert_eq!(worker_count_for(None, 32, false), 24);
+        assert_eq!(worker_count_for(None, 64, false), 24);
+        assert_eq!(worker_count_for(Some(0), 24, false), 1);
+        assert_eq!(worker_count_for(Some(20), 24, false), 20);
         assert_eq!(worker_count_for(None, 8, true), 6);
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    #[test]
+    fn cold_slow_limits_follow_the_general_worker_pool() {
+        let processors = 12;
+        let workers = worker_count_for(Some(4), processors, true);
+        let cold = slow_limit_for(None, false, workers);
+        assert_eq!(cold, 1);
+        assert_eq!(quiet_limit(Some("3/4"), workers, cold), 3);
+        assert_eq!(quiet_limit(Some("all"), workers, cold), 4);
+        assert_eq!(slow_limit_for(None, false, worker_count_for(None, processors, true)), 2);
+        assert_eq!(slow_limit_for(None, false, worker_count_for(None, 32, true)), 2);
+        assert_eq!(slow_limit_for(None, false, 1), 1);
     }
 
     /// A compile the memory guard put off is not recorded as refused: the
@@ -2515,7 +2602,7 @@ mod tests {
         assert!(p.retry_waits(), "but not at once");
         assert!(!crate::memguard::deferred(), "the thread's flag is taken");
         // Not queued during the pause, and a draw does not wait for it.
-        start(&p, REQUESTED);
+        start(&p, REQUESTED, true);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         let began = Instant::now();
         assert!(ready(&p).is_none());
@@ -2810,20 +2897,12 @@ mod tests {
     fn pending_pipeline_is_recorded_for_the_next_launch() {
         let mut p = Pending::new(Vec::new(), None);
         p.key = "pending-pipeline-test".to_owned();
-        // Simulate a worker that has taken the job but cannot finish it yet.
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        // A worker put the build off for memory, so the dispatch skips it.
+        p.retry_at.store(u64::MAX, Ordering::Relaxed);
         let p = Arc::new(p);
 
         assert!(!super::super::library::wanted_early(&p.key));
-        let r = ready(&p);
-        if compute_waits() {
-            // A compute pipeline is made on the asking thread (#243,
-            // `DARNER_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
-            // for the next launch.
-            assert!(p.made.get().is_some());
-            return;
-        }
-        assert!(r.is_none());
+        assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
     }
@@ -2976,15 +3055,16 @@ mod tests {
     #[test]
     fn slow_pipelines_get_the_quiet_limit_while_nothing_else_is_queued() {
         let mut queue = Queue::new();
-        assert_eq!(queue.slow_cap(), quiet_slow_limit());
+        let (slow, quiet) = (1, 3);
+        assert_eq!(queue.slow_cap(slow, quiet), quiet);
         let long = Arc::new(Pending::new(Vec::new(), None));
         assert_eq!(queue.push_as(&long, EARLY, true), Some(true));
-        assert_eq!(queue.slow_cap(), quiet_slow_limit());
+        assert_eq!(queue.slow_cap(slow, quiet), quiet);
         let quick = Arc::new(Pending::new(Vec::new(), None));
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
-        assert_eq!(queue.slow_cap(), slow_limit());
+        assert_eq!(queue.slow_cap(slow, quiet), slow);
         queue.others_at = Instant::now().checked_sub(QUIET);
-        assert_eq!(queue.slow_cap(), quiet_slow_limit());
+        assert_eq!(queue.slow_cap(slow, quiet), quiet);
     }
 
     #[test]
