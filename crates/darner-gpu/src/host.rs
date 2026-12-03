@@ -4690,8 +4690,50 @@ static PRELUDE_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// The largest buffer a snapshot refused whole is cut into
 /// ([`Host::snapshot_private_ranges`]): small enough to be cut from a pool block.
 const SNAPSHOT_PIECE: usize = 4 << 20;
-/// Snapshots that went in pieces ([`Host::snapshot_private_ranges`]).
+const SNAPSHOT_MIN_PIECE: usize = 256 << 10;
+/// Snapshots that had to retry after a refusal ([`Host::snapshot_private_ranges`]).
 static SNAPSHOT_PIECEWISE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pack dirty ranges into immutable uploads. A refusal leaves the copy cursor
+/// where it was, so retrying with smaller pieces cannot skip or repeat bytes.
+fn snapshot_ranges<T>(
+    ranges: &[(usize, usize)],
+    bytes: usize,
+    mut allocate: impl FnMut(usize) -> Option<T>,
+    reclaim: impl FnOnce(),
+    mut copy: impl FnMut(&T, usize, usize, usize),
+    mut keep: impl FnMut(T),
+) -> Result<(), usize> {
+    let mut ranges = ranges.iter().copied();
+    let mut range = ranges.next();
+    let mut left = bytes;
+    let mut limit = bytes;
+    let mut reclaim = Some(reclaim);
+    while left > 0 {
+        let size = left.min(limit);
+        let Some(upload) = allocate(size) else {
+            if let Some(reclaim) = reclaim.take() {
+                reclaim();
+                limit = size.min(SNAPSHOT_PIECE);
+            } else if size > SNAPSHOT_MIN_PIECE {
+                limit = (size / 2).max(SNAPSHOT_MIN_PIECE);
+            } else {
+                return Err(size);
+            }
+            continue;
+        };
+        let mut offset = 0;
+        while let Some((a, b)) = range.filter(|_| offset < size) {
+            let len = (b - a).min(size - offset);
+            copy(&upload, a, offset, len);
+            offset += len;
+            range = if a + len == b { ranges.next() } else { Some((a + len, b)) };
+        }
+        keep(upload);
+        left -= size;
+    }
+    Ok(())
+}
 
 struct CardShared {
     root: ID3D12RootSignature,
@@ -5308,7 +5350,7 @@ struct CardPlan {
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
     /// Per-shadow backups held until the GPU finishes a submission whose packed upload failed.
-    _fallback_uploads: Vec<ID3D12Resource>,
+    fallback_uploads: Vec<ID3D12Resource>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
     /// With [`land_capture`]: its slots of the capture, and the run of the
@@ -9670,7 +9712,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
-            _fallback_uploads: fallback_uploads,
+            fallback_uploads,
             upload_slot,
             capture: None,
         };
@@ -9946,66 +9988,68 @@ impl Host {
     /// The list is open, ranges are nonempty and within both buffers, and the
     /// caller keeps the destination and the returned upload alive through retirement.
     ///
-    /// Refused one buffer of the whole sum for want of memory (a PC at its commit limit:
-    /// 94 MB refused after an 800 MB packed upload was, and the run ended here), the
-    /// snapshot goes in pieces of [`SNAPSHOT_PIECE`] at most: those are cut from the
-    /// pool's blocks, memory already committed, where one can be (each piece is also
-    /// asked again once the spares are freed, as every upload buffer is). A piece still
-    /// refused ends the run, as before. Nothing here waits for memory to come back:
-    /// the caller holds the submission lock (and with the relay `QUEUE_ORDER`, which
-    /// the landing thread needs before a flight's retired uploads can go), so a wait
-    /// would stall every submission and free nothing.
+    /// When the whole sum is refused, reclaim uploads whose submissions
+    /// have already run and try pieces of at most [`SNAPSHOT_PIECE`].
+    /// A 16 GB run refused even 4 MiB while snapshotting 6 MiB, so keep
+    /// halving until a piece fits or the 256 KiB attempt is refused. The
+    /// submission lock (and with the relay `QUEUE_ORDER`) may be held here:
+    /// landing another flight can need those locks, so only reclaim work
+    /// already known to be complete.
     unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
         source: impl Fn(usize, *mut u8, usize), ranges: &[(usize, usize)], uploads: &mut Vec<ID3D12Resource>) {
         let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
-        if let Some((upload, mapped)) = self.upload_buffer(bytes as u64) {
-            let mut offset = 0;
-            for &(a, b) in ranges {
-                // SAFETY: the ranges are inside the copy and the new mapping fits their sum.
-                unsafe {
-                    source(a, mapped.add(offset), b - a);
-                    { let _m = crate::marks::copy(list, "ours: private ranges snapshot"); list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64); }
+        let copied = snapshot_ranges(
+            ranges,
+            bytes,
+            |size| {
+                // A list has finished with these uploads. Reuse one before
+                // upload_buffer asks for more memory (and may trim the pool).
+                if size <= SNAPSHOT_PIECE {
+                    let class = (size as u64).max(64 << 10).next_power_of_two();
+                    if let Some(chunk) = take_upload(false, class) {
+                        return Some((chunk.buffer, chunk.data as *mut u8));
+                    }
                 }
-                offset += b - a;
-            }
-            uploads.push(upload);
-            return;
-        }
-        SNAPSHOT_PIECEWISE.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(bytes, piece = SNAPSHOT_PIECE, "a snapshot refused whole for want of memory goes in pieces");
-        // Ranges cut to pieces, then packed into buffers of a piece at most.
-        let mut pieces: Vec<(usize, usize)> = Vec::new();
-        for &(a, b) in ranges {
-            let mut at = a;
-            while at < b {
-                let end = b.min(at + SNAPSHOT_PIECE);
-                pieces.push((at, end));
-                at = end;
-            }
-        }
-        let mut i = 0;
-        while i < pieces.len() {
-            let mut j = i;
-            let mut size = 0;
-            while j < pieces.len() && size + (pieces[j].1 - pieces[j].0) <= SNAPSHOT_PIECE {
-                size += pieces[j].1 - pieces[j].0;
-                j += 1;
-            }
-            let (upload, mapped) = self.upload_buffer(size as u64).unwrap_or_else(|| {
-                fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror (a piece of {size} refused)"))
-            });
-            let mut offset = 0;
-            for &(a, b) in &pieces[i..j] {
-                // SAFETY: the pieces are inside the copy and the new mapping fits their sum.
+                self.upload_buffer(size as u64)
+            },
+            || {
+                SNAPSHOT_PIECEWISE.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(bytes, piece = bytes.min(SNAPSHOT_PIECE), "a private snapshot was refused, reclaiming completed uploads and retrying");
+                self.reclaim_snapshot_uploads();
+            },
+            |(upload, mapped), at, offset, len| {
+                // SAFETY: the source and destination contain the range and
+                // the packed segment fits in this upload's mapping.
                 unsafe {
-                    source(a, mapped.add(offset), b - a);
-                    { let _m = crate::marks::copy(list, "ours: private ranges snapshot"); list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64); }
+                    source(at, mapped.add(offset), len);
+                    let _m = crate::marks::copy(list, "ours: private ranges snapshot");
+                    list.CopyBufferRegion(destination, at as u64, upload, offset as u64, len as u64);
                 }
-                offset += b - a;
-            }
-            uploads.push(upload);
-            i = j;
+            },
+            |(upload, _)| uploads.push(upload),
+        );
+        if let Err(size) = copied {
+            fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror (a piece of {size} refused)"));
         }
+    }
+
+    /// A finished flight may still be in the line waiting to land. Its
+    /// snapshots only feed the preceding sync list on DIRECT, so the
+    /// flight's fence is enough to release these resources.
+    fn reclaim_snapshot_uploads(&self) {
+        // SAFETY: a plain query of the fence signalled behind the flights.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let mut ready = Vec::new();
+        for item in &mut line().line {
+            if let Late::Run(flight) = item
+                && fence_reached(completed, flight.fence)
+                && let Some(card) = &mut flight.card
+            {
+                ready.append(&mut card.fallback_uploads);
+            }
+        }
+        // Release D3D12 resources outside the line lock.
+        drop(ready);
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
@@ -21647,6 +21691,63 @@ mod trail {
         assert!(text.contains("pipeline library: no call running"));
         assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
         assert!(!text.contains("thing 4 done"), "the oldest entries are dropped");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{SNAPSHOT_MIN_PIECE, SNAPSHOT_PIECE, snapshot_ranges};
+
+    #[test]
+    fn a_refused_snapshot_packs_disjoint_ranges_into_smaller_uploads() {
+        use std::cell::Cell;
+        const MIB: usize = 1 << 20;
+        let reclaimed = Cell::new(false);
+        let mut attempts = Vec::new();
+        let mut copies = Vec::new();
+        let mut held = Vec::new();
+        let result = snapshot_ranges(
+            &[(0, MIB / 2), (2 * MIB, 15 * MIB / 2)],
+            6 * MIB,
+            |size| {
+                attempts.push(size);
+                (reclaimed.get() && size <= MIB).then_some(attempts.len())
+            },
+            || assert!(!reclaimed.replace(true)),
+            |&upload, at, offset, len| copies.push((upload, at, offset, len)),
+            |upload| held.push(upload),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts, [6 * MIB, SNAPSHOT_PIECE, 2 * MIB, MIB, MIB, MIB, MIB, MIB, MIB]);
+        assert_eq!(held, [4, 5, 6, 7, 8, 9]);
+        assert_eq!(copies, [
+            (4, 0, 0, MIB / 2),
+            (4, 2 * MIB, MIB / 2, MIB / 2),
+            (5, 5 * MIB / 2, 0, MIB),
+            (6, 7 * MIB / 2, 0, MIB),
+            (7, 9 * MIB / 2, 0, MIB),
+            (8, 11 * MIB / 2, 0, MIB),
+            (9, 13 * MIB / 2, 0, MIB),
+        ]);
+    }
+
+    #[test]
+    fn a_refused_small_snapshot_retries_after_reclaim_and_stops_at_the_minimum() {
+        let mut attempts = Vec::new();
+        let size = 2 * SNAPSHOT_MIN_PIECE;
+        let result = snapshot_ranges(
+            &[(0, size)],
+            size,
+            |size| {
+                attempts.push(size);
+                None::<()>
+            },
+            || {},
+            |_, _, _, _| panic!("no upload was allocated"),
+            |_| panic!("no upload to keep"),
+        );
+        assert_eq!(result, Err(SNAPSHOT_MIN_PIECE));
+        assert_eq!(attempts, [size, size, SNAPSHOT_MIN_PIECE]);
     }
 }
 

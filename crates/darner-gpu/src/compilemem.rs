@@ -18,7 +18,9 @@
 //! runs, so the peak is seen, not the figure after the compiler has freed its
 //! scratch memory) above the baseline `max(private_at_start, private_now)`,
 //! shared among the compiles that overlapped it. Until a few are measured the
-//! guess is 1 GB. The floor of
+//! guess is 1 GB. The learned estimate keeps at least 64 MiB in reserve per
+//! compile, since a short spike can fall between samples, and accounts for
+//! the full recent measured peak. The floor of
 //! free physical memory (1024 MB) is soft: under it compiles go one at a
 //! time and none is refused for that; at least one always runs, so loading
 //! progresses. The residency state is read the same way at one point: an
@@ -52,7 +54,7 @@ const MB: u64 = 1 << 20;
 /// What a compile is expected to take before any is measured.
 pub(crate) const FIRST_GUESS: u64 = 1 << 30;
 /// The learned figure stays between these.
-const LEAST: u64 = 256 * MB;
+const LEAST: u64 = 64 * MB;
 const MOST: u64 = 6 << 30;
 /// Compiles measured before the guess gives way to the measured figure.
 const TRUSTED_AFTER: u64 = 4;
@@ -104,7 +106,7 @@ impl Estimator {
             // Not trusted yet: the guess, or a bigger one already seen.
             return FIRST_GUESS.max(self.peak as u64).min(MOST);
         }
-        ((self.mean * 1.5).max(self.peak * 0.5) as u64).clamp(LEAST, MOST)
+        ((self.mean * 1.5).max(self.peak) as u64).clamp(LEAST, MOST)
     }
 }
 
@@ -404,7 +406,7 @@ mod tests {
         }
         assert_eq!(e.expected(), GB, "three small ones do not lower a guess");
         e.record(100 * MB);
-        assert_eq!(e.expected(), LEAST, "measured, and not under the least");
+        assert_eq!(e.expected(), 150 * MB, "the mean and a half");
         let mut big = Estimator::default();
         for _ in 0..4 {
             big.record(2 * GB);
@@ -425,6 +427,26 @@ mod tests {
         let mut huge = Estimator::default();
         huge.record(100 * GB);
         assert_eq!(huge.expected(), 6 * GB, "and has a ceiling");
+    }
+
+    #[test]
+    fn cheap_compiles_use_the_lower_reserve_without_passing_the_memory_floors() {
+        let mut e = Estimator::default();
+        for _ in 0..431 {
+            e.record(0);
+        }
+        e.record(3 * MB);
+        let expected = e.expected();
+        assert_eq!(expected, 64 * MB);
+        assert_eq!(admit(figures(1120 * MB, 8 * GB), floors(), 1, expected, false), Verdict::Allow);
+        assert_eq!(admit(figures(1120 * MB, 8 * GB), floors(), 2, expected, false), Verdict::Throttle);
+        assert_eq!(admit(figures(434 * MB, 8 * GB), floors(), 1, expected, false), Verdict::Throttle);
+        assert_eq!(admit(figures(2 * GB, 4 * GB + expected - 1), floors(), 1, expected, false), Verdict::Commit);
+
+        // One large measurement keeps its full reserve even after many cheap
+        // compiles pulled the average down.
+        e.record(2 * GB);
+        assert_eq!(e.expected(), 2 * GB);
     }
 
     #[test]
@@ -540,7 +562,7 @@ mod tests {
             s.sample(10 * GB + 100 * MB);
             assert_eq!(s.finish(id, 10 * GB), Some(100 * MB));
         }
-        assert_eq!(s.estimator.expected(), LEAST);
+        assert_eq!(s.estimator.expected(), 150 * MB);
 
         // Concurrent persistent allocation burst (+7 GB) that remains committed
         // when the compile ends must not be billed to the compile.
@@ -548,7 +570,7 @@ mod tests {
         let id = s.running[0].id;
         s.sample(17 * GB);
         assert_eq!(s.finish(id, 17 * GB), Some(0));
-        assert_eq!(s.estimator.expected(), LEAST, "persistent growth must not poison expected");
+        assert_eq!(s.estimator.expected(), 120 * MB, "persistent growth must not poison expected");
 
         // A genuine transient compile spike (512 MB) riding on top of a 7 GB
         // persistent allocation is still measured accurately.
