@@ -174,3 +174,14 @@ Running a title: `darner run <exe> --console series-s|series-x --execute`, or th
 - `#[ignore]` means "needs a rig", and the reason is the runbook: `#[ignore = "benchmark"]`, `#[ignore = "a measurement, not a check"]`, `#[ignore = "wants DARNER_RELAY=2 DARNER_RELAY_COPY=1 and a process of its own"]`. Run them as `cargo test --release -p <crate> <name> -- --ignored --nocapture`. The only `[[bench]]` target is `cargo bench -p darner-shader` (`guard_runs`, `harness = false`, not run by CI).
 - **Coverage trap**: `cargo test --workspace` never compiles `crates/darner-gpu/tests/replay*.rs` — they are `#![cfg(all(windows, feature = "diagnostics"))]`, and only gate 2 (the `--all-features` clippy step) type-checks them. Use `cargo test -p darner-gpu --features diagnostics` when touching replay.
 - Before committing, assume `cargo xtask policy --staged` will run: a new `.bin`, `.png`, `.log` or any file over 640 KiB is refused, as is any long hex/base64 run. Allowed extensions are listed in `xtask/src/policy.rs:17-19`; the single exception in the tree is `crates/darner-formats/src/bcpack-tables.bin`, and `docs/asset-policy.md` says nothing else of that kind is accepted. A violation that lands needs a history rewrite, not a follow-up commit.
+
+## Local Orchestration, Subscriptions & Fork Workflow
+
+This machine (13th Gen Intel Core i5-13420H, 16 GB RAM, NVIDIA GeForce RTX 4050 Laptop 6 GB VRAM, Driver 621.40) runs multi-agent T3 Code orchestration targeting sustained ~30 FPS, stability, and visual fidelity.
+
+- **Available T3 Code Provider Subscriptions (7 accounts total):** Agents spawning delegates or subagents via T3 Code (`orchestrator_capabilities` / `delegate_task`) should spread parallel work across ALL available subscriptions rather than piling onto a single account:
+  - **4 Codex accounts (`gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6-sol`):** `codex`, `codex-3`, `codex-4`, `codex-additional`
+  - **1 OpenCode account (`opencode/gpt-6.1-sol`, `opencode/gpt-6-sol`, `opencode/gpt-5.6-sol`):** `opencode`
+  - **2 Antigravity accounts:** `antigravity`, `antigravity_2`
+- **Fork Remote (`victory-4050`):** Commit verified work regularly and push branches to `victory-4050` (`https://github.com/YashasVM/victory-4050.git`). Always run `cargo xtask policy --staged` (and targeted clippy/tests) before committing, and never commit game assets, logs, or dumps.
+- **Live Game Testing Policy:** Worker threads must **NOT** launch the live game on their own (thermal/hardware budget). Validate offline using captured logs, `darner translate`, unit tests, replay tests (`--features diagnostics`), and clippy; the Lead Orchestrator batches live tests once per integrated wave.
