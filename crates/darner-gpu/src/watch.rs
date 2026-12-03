@@ -857,14 +857,20 @@ fn overlaps(ranges: &[(usize, usize)], a: usize, b: usize) -> bool {
 fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.retain(|r| r.0 < r.1);
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match out.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => out.push((a, b)),
+    if !ranges.is_empty() {
+        let mut out = 0;
+        for i in 1..ranges.len() {
+            let (a, b) = ranges[i];
+            if a <= ranges[out].1 {
+                ranges[out].1 = ranges[out].1.max(b);
+            } else {
+                out += 1;
+                ranges[out] = (a, b);
+            }
         }
+        ranges.truncate(out + 1);
     }
-    out
+    ranges
 }
 
 thread_local! {
@@ -9205,6 +9211,16 @@ mod ask_holds {
             VirtualFree(p as *mut _, 0, MEM_RELEASE);
             VirtualFree(q as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn merging_reuses_the_ranges_allocation() {
+        let ranges = vec![(30, 31), (9, 20), (1, 5), (2, 3), (1, 5), (5, 9), (8, 7), (9, 9)];
+        let allocation = ranges.as_ptr();
+        let compacted = merged(ranges);
+        assert_eq!(compacted, [(1, 20), (30, 31)]);
+        assert_eq!(compacted.as_ptr(), allocation);
+        assert!(merged(Vec::new()).is_empty());
     }
 
     #[test]
