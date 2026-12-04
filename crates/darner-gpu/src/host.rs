@@ -15850,6 +15850,8 @@ struct Batch {
     /// Reusable `(span_idx, from, to)` work list for [`Batch::refresh_front`]
     /// (indexes [`Batch::spans`] so no `Arc<Shadow>` is cloned or dropped).
     front_dirty: Vec<(usize, usize, usize)>,
+    /// Reused by [`sift_indexed`], one mask of dirty spans per worker chunk.
+    front_keep: Vec<std::sync::atomic::AtomicU64>,
     front_given: Vec<u32>,
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// `(copy, first byte)` of the 64 KiB blocks this submission leaves on the
@@ -15931,35 +15933,56 @@ fn front_sift() -> bool {
     crate::toggled!("DARNER_FRONT_SIFT")
 }
 
-/// [`front_sift`]: filters `(span_idx, from, to)` entries in parallel using
-/// 64-item scoped chunks and a pre-snapshotted `ahead` list (zero `Arc<Shadow>`
-/// clones and zero journal locks per span), preserving order in place.
+/// [`front_sift`]: each worker records just the dirty spans in its chunk.
+/// The submitting thread compacts those spans in order, visiting each
+/// chunk's mask once even when all 64 spans are clean.
 fn sift_indexed(
     dirty: &mut Vec<(usize, usize, usize)>,
-    spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
-    ahead: &[(usize, usize)],
+    keep: &mut Vec<std::sync::atomic::AtomicU64>,
+    is_dirty: impl Fn((usize, usize, usize)) -> bool + Sync,
 ) {
-    use std::sync::atomic::AtomicBool;
-    const SIFT_CHUNK: usize = 64;
-    let keep: Vec<AtomicBool> = (0..dirty.len()).map(|_| AtomicBool::new(false)).collect();
-    crate::shadow::wide_each_scoped(dirty.len(), SIFT_CHUNK, &|lo, hi| {
-        for i in lo..hi {
-            let (idx, from, to) = dirty[i];
-            if !spans[idx].0.nothing_new_with(ahead, from, to - from) {
-                keep[i].store(true, Ordering::Relaxed);
+    const SIFT_CHUNK: usize = u64::BITS as usize;
+    keep.resize_with(dirty.len().div_ceil(SIFT_CHUNK), Default::default);
+    crate::shadow::wide_each_scoped(keep.len(), 1, &|lo, hi| {
+        for (chunk, mask) in (lo..hi).zip(&keep[lo..hi]) {
+            let start = chunk * SIFT_CHUNK;
+            let end = (start + SIFT_CHUNK).min(dirty.len());
+            let mut bits = 0u64;
+            for (bit, &span) in dirty[start..end].iter().enumerate() {
+                bits |= u64::from(is_dirty(span)) << bit;
             }
+            mask.store(bits, Ordering::Relaxed);
         }
     });
-    let all = dirty.len();
-    let mut idx = 0usize;
-    dirty.retain(|_| {
-        let keep_one = keep[idx].load(Ordering::Relaxed);
-        idx += 1;
-        keep_one
-    });
-    let skipped = (all - dirty.len()) as u64;
-    if skipped != 0 {
-        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+    let mut next = 0;
+    for (chunk, mask) in keep.iter_mut().enumerate() {
+        let mut bits = *mask.get_mut();
+        while bits != 0 {
+            let at = chunk * SIFT_CHUNK + bits.trailing_zeros() as usize;
+            dirty[next] = dirty[at];
+            next += 1;
+            bits &= bits - 1;
+        }
+    }
+    dirty.truncate(next);
+}
+
+#[test]
+fn parallel_front_sift_matches_serial_filter_across_chunks() {
+    let mut masks = Vec::new();
+    for len in [321, 0, 1, 63, 64, 65, 255, 256, 257, 6_622] {
+        let spans: Vec<_> = (0..len).map(|idx| (idx, idx * 16, idx * 16 + 8)).collect();
+        for stride in [1, 17, 64, 0] {
+            // Include both ends of each chunk, including the partial last one.
+            let is_dirty = |(idx, _, _): (usize, usize, usize)| {
+                stride != 0 && (idx.is_multiple_of(stride) || idx % 64 == 63 || idx + 1 == len)
+            };
+            let mut expected = spans.clone();
+            expected.retain(|&span| is_dirty(span));
+            let mut actual = spans.clone();
+            sift_indexed(&mut actual, &mut masks, is_dirty);
+            assert_eq!(actual, expected, "{len} spans, stride {stride}");
+        }
     }
 }
 
@@ -16572,10 +16595,6 @@ impl Batch {
                     self.front_dirty.push((span_idx, from, to));
                 }
             }
-            let skipped = (all - self.front_dirty.len()) as u64;
-            if skipped != 0 {
-                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-            }
         } else {
             for (key, from, to) in self.front_spans.drain(..) {
                 let Some(&span_idx) = self.spans_at.get(&key) else {
@@ -16589,18 +16608,22 @@ impl Batch {
                 self.front_dirty.push((span_idx, from, to));
             }
             if parallel_sift {
-                sift_indexed(&mut self.front_dirty, &self.spans, &self.ahead_snap);
+                let spans = &self.spans;
+                let ahead_snap = &self.ahead_snap;
+                sift_indexed(&mut self.front_dirty, &mut self.front_keep, |(idx, from, to)| {
+                    !spans[idx].0.nothing_new_with(ahead_snap, from, to - from)
+                });
             } else {
                 let mut same = crate::shadow::nothing_new_all(
                     self.front_dirty.iter().map(|&(idx, from, to)| (&*self.spans[idx].0, from, to)),
                 )
                 .into_iter();
                 self.front_dirty.retain(|_| !same.next().unwrap_or(false));
-                let skipped = (all - self.front_dirty.len()) as u64;
-                if skipped != 0 {
-                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                }
             }
+        }
+        let skipped = (all - self.front_dirty.len()) as u64;
+        if skipped != 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
         }
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
@@ -23050,16 +23073,22 @@ mod refresh_tests {
     /// items alongside buffer copies (both empty and non-empty `due`).
     #[test]
     fn refresh_front_zero_arc_matches_and_runs_due() {
+        check_refresh_front(4);
+        check_refresh_front(129);
+    }
+
+    fn check_refresh_front(copies_per_kind: usize) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let _view = crate::watch::one_view_test();
         let _one = one_submission();
         const STRIDE: usize = 2 * PAGE;
-        let watched = title(4 * STRIDE, false);
-        let views = title(4 * STRIDE, true);
-        // SAFETY: fresh committed test allocations of 4 * STRIDE bytes each.
+        let bytes = copies_per_kind * STRIDE;
+        let watched = title(bytes, false);
+        let views = title(bytes, true);
+        // SAFETY: fresh committed test allocations of `bytes` bytes each.
         unsafe {
-            std::ptr::write_bytes(watched as *mut u8, 0x33, 4 * STRIDE);
-            std::ptr::write_bytes(views as *mut u8, 0x44, 4 * STRIDE);
+            std::ptr::write_bytes(watched as *mut u8, 0x33, bytes);
+            std::ptr::write_bytes(views as *mut u8, 0x44, bytes);
         }
 
         let make = |base: usize, slot: usize| {
@@ -23070,10 +23099,10 @@ mod refresh_tests {
             (s, start, start + STRIDE, data)
         };
         let mut copies = Vec::new();
-        for slot in 0..4 {
+        for slot in 0..copies_per_kind {
             copies.push(make(watched, slot));
         }
-        for slot in 0..4 {
+        for slot in 0..copies_per_kind {
             let entry = make(views, slot);
             // Second pass publishes guarded view pages.
             entry.0.update(entry.1, STRIDE);
@@ -23087,11 +23116,12 @@ mod refresh_tests {
             batch.spans.push((s.clone(), *from, *to));
         }
 
-        // Dirty 1 watched copy (index 1) and 1 guarded copy (index 5).
+        // Dirty one watched copy and one guarded copy.
+        let guarded = copies_per_kind + 1;
         // SAFETY: committed test memory owned by this test.
         unsafe {
             ((copies[1].1 + 64) as *mut u32).write_volatile(0x1122_3344);
-            ((copies[5].1 + 96) as *mut u32).write_volatile(0x5566_7788);
+            ((copies[guarded].1 + 96) as *mut u32).write_volatile(0x5566_7788);
         }
         let ask_ranges: Vec<(usize, usize)> = copies.iter().map(|&(_, from, to, _)| (from, to)).collect();
         crate::watch::ask_once(&ask_ranges);
@@ -23101,9 +23131,11 @@ mod refresh_tests {
         crate::watch::ahead_snapshot_into(&mut ahead_snap);
         let mut indexed: Vec<(usize, usize, usize)> =
             copies.iter().enumerate().map(|(i, &(_, from, to, _))| (i, from, to)).collect();
-        super::sift_indexed(&mut indexed, &batch.spans, &ahead_snap);
+        super::sift_indexed(&mut indexed, &mut batch.front_keep, |(idx, from, to)| {
+            !batch.spans[idx].0.nothing_new_with(&ahead_snap, from, to - from)
+        });
         let dirty_indices: Vec<usize> = indexed.iter().map(|&(i, _, _)| i).collect();
-        assert_eq!(dirty_indices, [1, 5], "sift_indexed kept wrong dirty subset");
+        assert_eq!(dirty_indices, [1, guarded], "sift_indexed kept wrong dirty subset");
 
         // Pass 1: empty `due`, mixed clean + dirty spans.
         let counts_before: Vec<usize> = copies.iter().map(|(s, ..)| Arc::strong_count(s)).collect();
@@ -23125,14 +23157,14 @@ mod refresh_tests {
 
         // SAFETY: reading host copy memory owned by this test.
         assert_eq!(unsafe { (copies[1].3.add(64) as *const u32).read() }, 0x1122_3344);
-        assert_eq!(unsafe { (copies[5].3.add(96) as *const u32).read() }, 0x5566_7788);
+        assert_eq!(unsafe { (copies[guarded].3.add(96) as *const u32).read() }, 0x5566_7788);
         crate::watch::ask_once_end();
 
         // Pass 2: non-empty `due` alongside dirty watched + guarded spans.
         // SAFETY: committed test memory owned by this test.
         unsafe {
             ((copies[2].1 + 128) as *mut u32).write_volatile(0xAABB_CCDD);
-            ((copies[6].1 + 160) as *mut u32).write_volatile(0xEEFF_0011);
+            ((copies[guarded + 1].1 + 160) as *mut u32).write_volatile(0xEEFF_0011);
         }
         crate::watch::ask_once(&ask_ranges);
         batch.ahead.clear();
@@ -23150,7 +23182,7 @@ mod refresh_tests {
         }
         // SAFETY: reading host copy memory owned by this test.
         assert_eq!(unsafe { (copies[2].3.add(128) as *const u32).read() }, 0xAABB_CCDD);
-        assert_eq!(unsafe { (copies[6].3.add(160) as *const u32).read() }, 0xEEFF_0011);
+        assert_eq!(unsafe { (copies[guarded + 1].3.add(160) as *const u32).read() }, 0xEEFF_0011);
 
         crate::watch::ask_once_end();
     }
