@@ -429,17 +429,19 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
-/// Whether a submitted list is left without a host list until the title
-/// resets it (`DARNER_LIST_LAZY=1`; off: it gets a new one at once, as
-/// before). Every title list held one at all times, recording or not, each
-/// with two command allocators that keep their largest recording over a
-/// reset. Left without one, the lists the title keeps and does not reset
-/// for a while hold nothing, and the pool ([`IDLE_MOST`]) caps the rest.
+/// Whether a submitted list waits until its next reset to take a host list.
+/// Thin recordings return their backing lists to a separate cache, where an
+/// eager replacement can keep a command allocator idle indefinitely. Use the
+/// lazy path by default for thin lists on small hosts. `DARNER_LIST_LAZY=0`
+/// restores eager replacement, and `DARNER_LIST_LAZY=1` opts in on any host.
 #[cfg(windows)]
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_LIST_LAZY").is_some_and(|v| v == "1");
+        let on = std::env::var_os("DARNER_LIST_LAZY").map_or_else(
+            || crate::residency::small_host_ram() && thin::on(),
+            |v| v == "1",
+        );
         if on {
             tracing::info!("submitted lists keep no host list until their reset (DARNER_LIST_LAZY)");
         }
@@ -827,10 +829,15 @@ fn new_list(
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    #[cfg(windows)]
+    let list = open_boxed(kind, pipeline);
+    #[cfg(not(windows))]
+    let list = boxed(kind, pipeline, false);
+    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
-/// A list; with `thin` one whose calls are written down (it has no host list).
+/// A list without a host recording. Thin lists write down their calls, and
+/// a lazy backing list takes a host list at its first translated reset.
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
@@ -855,13 +862,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         closed: AtomicBool::new(false),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: None,
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -877,6 +878,20 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     });
     #[cfg(not(windows))]
     let _ = pipeline;
+    list
+}
+
+/// A direct list open for recording at creation.
+#[cfg(windows)]
+fn open_boxed(kind: u32, pipeline: This) -> Box<List> {
+    let mut list = boxed(kind, pipeline, false);
+    list.host = crate::host::host().and_then(|h| match h.new_list() {
+        Ok(list) => Some(list),
+        Err(e) => {
+            tracing::warn!(error = %e, "no host command list");
+            None
+        }
+    });
     list
 }
 

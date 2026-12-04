@@ -346,13 +346,13 @@ impl Recording {
         }
     }
 
-    /// The list of ours it went to (null: it was never begun).
+    /// The list of ours it went to (null until translation, or for an empty recording).
     pub(crate) fn back(&self) -> This {
         held(&self.inner).back as This
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(&self, lazy: bool) {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
@@ -360,12 +360,19 @@ impl Recording {
                     inner.scheduled = false;
                     return;
                 };
-                if inner.back == 0 {
+                // A list opened with no pipeline and closed without a call
+                // between can submit as empty without taking a host list.
+                if inner.back == 0 && (!lazy || chunk.as_slice() != [RESET | (1 << 16), 0, CLOSE]) {
                     inner.back = back_list(self.kind) as usize;
                 }
                 (chunk, inner.back as This)
             };
-            let closed = self.translate_on(back, &chunk);
+            let closed = if back.is_null() {
+                STATS[0].fetch_add(2, Relaxed);
+                true
+            } else {
+                self.translate_on(back, &chunk)
+            };
             self.translated(chunk, closed, true);
         }
     }
@@ -458,6 +465,15 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            #[cfg(not(test))]
+            if super::lazy() {
+                // SAFETY: the recording's last owner returns its backing list.
+                // Submitted host lists have already been detached. Anything
+                // still attached was never sent to the GPU.
+                let back = unsafe { &mut *(inner.back as *mut List) };
+                back.host = None;
+                back.earlier.clear();
+            }
             held(&BACKS).push(inner.back);
         }
     }
@@ -487,7 +503,13 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    let pipeline = std::ptr::null();
+    let list = if super::lazy() {
+        super::boxed(kind, pipeline, false)
+    } else {
+        super::open_boxed(kind, pipeline)
+    };
+    let list: This = Box::into_raw(list).cast_const().cast();
     super::close(list);
     list
 }
@@ -518,7 +540,7 @@ fn start() {
                     }
                 };
                 crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(super::lazy()))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -1500,6 +1522,25 @@ mod tests {
     /// over before, and written down again once it binds another; the
     /// other lists are not.
     #[test]
+    fn empty_lazy_recording_closes_without_a_backing_list() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        front.put(CLOSE, &[]);
+        let recording = front.recording.take().unwrap();
+        {
+            let mut inner = held(&recording.inner);
+            inner.chunks.push_back(std::mem::take(&mut front.words));
+            inner.handed = 1;
+        }
+
+        recording.run(true);
+
+        assert!(recording.done());
+        assert!(recording.back().is_null());
+        assert_eq!(held(&recording.inner).translated, 1);
+    }
+
+    #[test]
     fn a_bake_is_translated_at_the_call_after_what_came_before() {
         TITLE.set(true);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1518,7 +1559,7 @@ mod tests {
                     match next {
                         Some(r) => {
                             std::thread::sleep(std::time::Duration::from_millis(20));
-                            r.run();
+                            r.run(false);
                         }
                         None if stop.load(Acquire) => break,
                         None => {}
