@@ -20,13 +20,15 @@
 //! shared among the compiles that overlapped it. Until a few are measured the
 //! guess is 1 GB. The learned estimate keeps at least 64 MiB in reserve per
 //! compile, since a short spike can fall between samples, and accounts for
-//! the full recent measured peak. The floor of
-//! free physical memory (1024 MB) is soft: under it compiles go one at a
-//! time and none is refused for that; at least one always runs, so loading
-//! progresses. The residency state is read the same way at one point: an
-//! allocation that just failed with out-of-memory
-//! ([`crate::residency::upload_refused`]) lets no second compile start for
-//! its half second.
+//! the full recent measured peak. Under the soft free-RAM floor (1024 MB),
+//! compiles normally go one at a time. Once the estimate reaches the 64 MiB
+//! minimum, more can run if their combined reserve, including the new compile,
+//! fits above both the smaller free-RAM floor and the full commit floor.
+//! A 16 GB run had 675 MiB free and 31,518 MiB of commit headroom, including
+//! potential pagefile growth, while 445 compiles waited for the single slot.
+//! One compile can run whenever commit allows it. After an out-of-memory
+//! allocation failure ([`crate::residency::upload_refused`]), compiles run
+//! one at a time for half a second.
 //!
 //! A compile that is not let start is put off, not refused for good: a
 //! pipeline worker waits for the ones running (up to 10 s), any other thread
@@ -56,6 +58,8 @@ pub(crate) const FIRST_GUESS: u64 = 1 << 30;
 /// The learned figure stays between these.
 const LEAST: u64 = 64 * MB;
 const MOST: u64 = 6 << 30;
+/// Free RAM to leave when admitting additional cheap compiles below the soft floor.
+const CHEAP_PHYSICAL_FLOOR: u64 = 128 * MB;
 /// Compiles measured before the guess gives way to the measured figure.
 const TRUSTED_AFTER: u64 = 4;
 /// How often the process's memory is looked at (milliseconds).
@@ -75,8 +79,9 @@ fn on() -> bool {
         let on = std::env::var_os("DARNER_COMPILE_MEMORY").is_none_or(|v| v != "0");
         tracing::info!(
             on,
-            "compile memory: a driver compile starts only while the PC's commit, less what the compiles running are expected to take (first guess {} MB each, then learned), stays over the commit floor; under the soft floor of free memory they go one at a time (DARNER_COMPILE_MEMORY=0 turns it off)",
-            FIRST_GUESS >> 20
+            "compile memory: admission keeps the commit floor; below the soft free-memory floor, learned {} MB compiles may run together if their reserves fit above {} MB free (DARNER_COMPILE_MEMORY=0 turns it off)",
+            LEAST >> 20,
+            CHEAP_PHYSICAL_FLOOR >> 20,
         );
         on
     })
@@ -114,11 +119,24 @@ impl Estimator {
 /// each expected to take `expected` bytes that the system's free figures may
 /// not show yet: they are taken off before the floors are applied. With none
 /// running only the floors are asked, so a compile always goes ahead where
-/// the PC itself has room. `just_failed`: an allocation failed a moment ago
-/// (`residency::upload_refused`): while others run, wait.
+/// the PC itself has room. A recent allocation failure makes additional
+/// compiles wait (`residency::upload_refused`).
 pub(crate) fn admit(figures: Option<Figures>, floors: Floors, running: usize, expected: u64, just_failed: bool) -> Verdict {
-    let verdict = crate::memguard::decide((running as u64).saturating_mul(expected), figures, floors);
-    if verdict == Verdict::Allow && just_failed && running > 0 { Verdict::Throttle } else { verdict }
+    let reserved = (running as u64).saturating_mul(expected);
+    let verdict = crate::memguard::decide(reserved, figures, floors);
+    if running == 0 || verdict.refuses() {
+        return verdict;
+    }
+    if just_failed {
+        return Verdict::Throttle;
+    }
+    if verdict == Verdict::Throttle && expected == LEAST {
+        let cheap_floors = Floors { physical: floors.physical.min(CHEAP_PHYSICAL_FLOOR), ..floors };
+        if crate::memguard::decide(reserved.saturating_add(expected), figures, cheap_floors) == Verdict::Allow {
+            return Verdict::Allow;
+        }
+    }
+    verdict
 }
 
 /// One compile in progress.
@@ -269,11 +287,9 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
             }
             return Some(Permit { id });
         }
-        // Under the soft floor of free physical memory a compile waits for
-        // the ones running (there is one: with none it is let start) and is
-        // not put off, if on a pipeline worker. Over the commit floor, with
-        // none running there is nothing whose end would free memory: the PC
-        // is short of it for other reasons, and the compile is put off.
+        // A pipeline worker throttled for free RAM or a recent allocation
+        // failure waits for the compiles already running. Below the commit
+        // floor, if none are running, the compile is put off immediately.
         // A thread other than the pipeline workers (one the title may be
         // waiting on) does not wait past its patience under the soft floor
         // either: its compile is put off and made again later instead of
@@ -369,6 +385,7 @@ fn line(g: &Gate) {
     tracing::info!(
         n,
         pressured = crate::residency::pressured(),
+        recent_upload_oom = crate::residency::upload_refused(),
         "compile memory: process {} MB private, {} MB in memory; the PC has {} MB free and {} MB left to commit; buffer mirror span {} MB, texture staging {} MB; compiles: {text}",
         mb(p.private),
         mb(p.working),
@@ -439,14 +456,19 @@ mod tests {
         let expected = e.expected();
         assert_eq!(expected, 64 * MB);
         assert_eq!(admit(figures(1120 * MB, 8 * GB), floors(), 1, expected, false), Verdict::Allow);
-        assert_eq!(admit(figures(1120 * MB, 8 * GB), floors(), 2, expected, false), Verdict::Throttle);
-        assert_eq!(admit(figures(434 * MB, 8 * GB), floors(), 1, expected, false), Verdict::Throttle);
+        assert_eq!(admit(figures(675 * MB, 31_518 * MB), floors(), 5, expected, false), Verdict::Allow);
+        // The relaxed check reserves memory for the incoming compile as well.
+        assert_eq!(admit(figures(384 * MB, 8 * GB), floors(), 3, expected, false), Verdict::Allow);
+        assert_eq!(admit(figures(383 * MB, 8 * GB), floors(), 3, expected, false), Verdict::Throttle);
+        assert_eq!(admit(figures(675 * MB, 31_518 * MB), floors(), 1, expected, true), Verdict::Throttle);
+        assert_eq!(admit(figures(675 * MB, 4 * GB + expected), floors(), 1, expected, false), Verdict::Throttle);
         assert_eq!(admit(figures(2 * GB, 4 * GB + expected - 1), floors(), 1, expected, false), Verdict::Commit);
 
         // One large measurement keeps its full reserve even after many cheap
         // compiles pulled the average down.
         e.record(2 * GB);
         assert_eq!(e.expected(), 2 * GB);
+        assert_eq!(admit(figures(675 * MB, 31_518 * MB), floors(), 1, e.expected(), false), Verdict::Throttle);
     }
 
     #[test]

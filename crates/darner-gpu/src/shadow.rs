@@ -12423,23 +12423,43 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
 /// [`window`] cuts the windows of asks that give a length on a finer grid.
 const WINDOW: u64 = 4 << 20;
 
-/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
-/// unless `DARNER_WINDOW_KB` names a smaller power of two (64 at least).
+/// The grid the windows of asks with a length are cut on, in bytes.
 /// A window is the PC's memory, all of it, however little of it is read:
 /// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
 /// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end ([`reach`] past the cell), and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
 fn window() -> u64 {
-    static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *GRID.get_or_init(|| {
-        let kb = std::env::var("DARNER_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+    window_sizing().0
+}
+
+/// Apply the NVIDIA launcher's measured small-host defaults to direct runs
+/// as well. The 1 MiB grid and root tails reduced live windows from 3,400
+/// to 2,598 MiB on its 16 GB test. They are a pair because the 4 MiB grid
+/// would otherwise make full-cell windows alongside the tails. Keep the
+/// previous sizing rules when either knob is explicitly set.
+fn window_sizing() -> (u64, bool) {
+    static SIZING: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
+    *SIZING.get_or_init(|| {
+        let kb = std::env::var_os("DARNER_WINDOW_KB");
+        let tails = std::env::var_os("DARNER_WINDOW_TAILS");
+        let physical = if kb.is_none() && tails.is_none() {
+            crate::residency::memory_status().map(|s| s.ullTotalPhys)
+        } else {
+            None
+        };
+        window_sizing_for(kb.as_deref(), tails.as_deref(), physical)
     })
+}
+
+fn window_sizing_for(kb: Option<&std::ffi::OsStr>, tails: Option<&std::ffi::OsStr>, physical: Option<u64>) -> (u64, bool) {
+    const SMALL_HOST: u64 = (16 << 30) + (512 << 20);
+    if kb.is_none() && tails.is_none() && physical.is_some_and(|bytes| (1..=SMALL_HOST).contains(&bytes)) {
+        return (1 << 20, true);
+    }
+    let kb = kb.and_then(|v| v.to_str()?.trim().parse::<u64>().ok());
+    (grid(kb), tails.is_some_and(|v| v == "1"))
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
@@ -12528,16 +12548,15 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
 /// lower in the cell later makes a longer tail, which every ask from then
 /// on takes, and the shorter one goes when nothing holds it any more.
-/// shortcut: off unless `DARNER_WINDOW_TAILS=1`. A longer tail is another
-/// host buffer than the shorter one: what was bound to the shorter stays
+/// Enabled by the small-host defaults or `DARNER_WINDOW_TAILS=1`. A longer
+/// tail uses a separate host buffer: what was bound to the shorter stays
 /// right only because every list brings up to date the copy it bound
 /// (`draw.rs` keeps a root view's copy with its slot). It pays only
 /// together with `DARNER_WINDOW_KB` below 4096: on the 4 MiB grid an ask
 /// with a length in the same cell makes the whole cell's window, and the
 /// tail is that.
 fn tails() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    window_sizing().1
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -13822,9 +13841,9 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach_in, grown_extent, holder, holding_in,
+        GROW_STEP, TAIL_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach_in, grown_extent, holder, holding_in,
         longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window,
-        window_of,
+        window_of, window_sizing_for,
     };
     use std::collections::BTreeMap;
     use std::sync::{Arc, Weak};
@@ -14344,6 +14363,28 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn small_hosts_cut_sized_windows_and_keep_root_reach() {
+        use std::ffi::OsStr;
+
+        let small = Some(16 << 30);
+        let (grid, tails) = window_sizing_for(None, None, small);
+        assert_eq!((grid, tails), (1 << 20, true));
+        assert_eq!(window_sizing_for(None, None, Some((16 << 30) + (512 << 20) + 1)), (WINDOW, false));
+        assert_eq!(window_sizing_for(None, None, None), (WINDOW, false));
+        assert_eq!(window_sizing_for(Some(OsStr::new("4096")), None, small), (WINDOW, false));
+        assert_eq!(window_sizing_for(None, Some(OsStr::new("0")), small), (WINDOW, false));
+        assert_eq!(window_sizing_for(Some(OsStr::new("256")), Some(OsStr::new("1")), small), (256 << 10, true));
+
+        let cell = 8 * WINDOW;
+        let address = cell + 3 * grid + TAIL_STEP;
+        let reach = 2 << 20;
+        assert_eq!(named_window(address, address + 4096, false, grid, reach), (cell + 3 * grid, grid));
+        let (start, len) = tail_of(address, address + 1, reach);
+        assert_eq!(start, address);
+        assert_eq!(start + len, cell + WINDOW + reach);
     }
 }
 
