@@ -667,18 +667,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    float estimate_luma = dot(found, LUMA);
     if (chroma_scrub != 0) {
-        // Opt-in chromatic probe-garbage scrub (`DARNER_AMBIENT_CHROMA_SCRUB=1`):
-        // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
-        // spikes left by unbuilt/stale screen probes on thin foliage edges.
-        // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
-        // and natural foliage bounce stay within these channel ratios.
-        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
-        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+        // Even a dim spike can stand out where the estimated light is lower.
+        // Keep the 0.02 cutoff in brighter areas and the same chroma tests.
+        float cutoff = clamp(estimate_luma, 1e-6, 0.02);
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > cutoff) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > cutoff) was = 0.0;
     }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
+    float top = max(estimate_luma * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     // Never under `least` times the estimate (1 without rays; the band's with them).
@@ -1553,14 +1552,9 @@ mod tests {
         assert!(chroma_scrub_for(Some(s("1"))));
     }
 
-    /// Runs the compiled `RAISE` compute shader on D3D12 hardware and WARP in
-    /// both default (scrub off) and opt-in (`DARNER_AMBIENT_CHROMA_SCRUB=1`)
-    /// modes, proving:
-    /// - default mode keeps existing magenta/violet probe filtering verbatim
-    ///   while leaving acid-green/electric-cyan untouched;
-    /// - opt-in mode additionally scrubs acid-green and electric-cyan spikes;
-    /// - neutral daylight, blue sky, coastal/deep water tones, warm sunset/lamp
-    ///   lighting, and natural/deep foliage bounce are preserved in both modes.
+    /// Runs `RAISE` on D3D12 hardware and WARP with and without the opt-in
+    /// scrub. The dim cases keep the same chroma with every channel below
+    /// the old 0.02 cutoff, including the green and cyan spikes.
     #[test]
     fn raise_opt_in_chroma_scrub_filters_spikes_and_preserves_scene_tones_on_hardware_and_warp() {
         use crate::host::transition;
@@ -1702,12 +1696,6 @@ mod tests {
                 );
 
                 let mut ptr = std::ptr::null_mut();
-                up_light.Map(0, None, Some(&mut ptr)).unwrap();
-                for (i, &(_, rgb, _, _)) in inputs.iter().enumerate() {
-                    ptr.cast::<u32>().add(i).write(pack_rgb9e5(rgb));
-                }
-                up_light.Unmap(0, None);
-
                 up_depth.Map(0, None, Some(&mut ptr)).unwrap();
                 for i in 0..12usize {
                     ptr.cast::<f32>().add(i).write(0.1);
@@ -1810,8 +1798,19 @@ mod tests {
                 ]);
                 harness.submit_and_wait();
 
-                for (ready, scrub_on) in [(false, false), (true, false), (true, true)] {
+                for (ready, scrub_on, scale) in [
+                    (false, false, 1.0f32),
+                    (true, false, 1.0),
+                    (true, true, 1.0),
+                    (true, false, 0.02),
+                    (true, true, 0.02),
+                ] {
                     let list = &harness.list;
+                    up_light.Map(0, None, Some(&mut ptr)).unwrap();
+                    for (i, &(_, rgb, _, _)) in inputs.iter().enumerate() {
+                        ptr.cast::<u32>().add(i).write(pack_rgb9e5(rgb.map(|c| c * scale)));
+                    }
+                    up_light.Unmap(0, None);
                     up_points.Map(0, None, Some(&mut ptr)).unwrap();
                     ptr.cast::<f32>().add(count * 4).write(if ready { 1.0 } else { 0.0 });
                     up_points.Unmap(0, None);
@@ -1832,7 +1831,7 @@ mod tests {
 
                     // RS: RootConstants(14, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
                     let mut words = [0u32; WORDS];
-                    words[0] = 1.0f32.to_bits(); // level
+                    words[0] = scale.to_bits(); // level
                     words[1] = 0.0f32.to_bits(); // constant
                     words[2] = 0.0f32.to_bits(); // strength
                     words[3] = 0.6f32.to_bits(); // radius
@@ -1887,16 +1886,17 @@ mod tests {
                             continue;
                         }
                         let out_rgb = unpack_rgb9e5(got[i]);
-                        let should_scrub = if scrub_on { scrub_when_on } else { scrub_off };
+                        // The legacy magenta/violet rules retain their absolute cutoff.
+                        let should_scrub = if scrub_off { scale == 1.0 } else { scrub_on && scrub_when_on };
                         let want = if should_scrub {
-                            [0.2, 0.2, 0.2]
+                            [0.2 * scale; 3]
                         } else {
-                            input_rgb.map(|c| c.max(0.2))
+                            input_rgb.map(|c| c.max(0.2) * scale)
                         };
                         for ch in 0..3 {
                             assert!(
-                                (out_rgb[ch] - want[ch]).abs() < 0.015,
-                                "{label} scrub={scrub_on} pixel {i} ({name}) ch {ch}: got {out_rgb:?}, want {want:?}"
+                                (out_rgb[ch] - want[ch]).abs() < 0.015 * scale,
+                                "{label} scrub={scrub_on} scale={scale} pixel {i} ({name}) ch {ch}: got {out_rgb:?}, want {want:?}"
                             );
                         }
                     }
