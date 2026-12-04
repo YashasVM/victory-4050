@@ -8,18 +8,15 @@
 //! the title's threads").
 //!
 //! A first use queues the pipeline and waits for it within a budget per
-//! frame, so the cheap ones (menus, one-off passes such as a colour-grading
-//! bake) are there at once as before; past the budget a draw or dispatch
-//! whose pipeline is not ready is dropped, as an untranslated one is.
+//! frame. Ordinary draws and known long ray-tracing resolves can be dropped
+//! while workers build them.
 //!
-//! The default budget is half a second per title frame. A pass the title
-//! runs only once and whose pipeline takes longer is lost. Passes over the
-//! screen (no vertex input, no depth) have workers and a longer budget of
-//! their own ([`screen_budget`]): the title fills its lighting tables with
-//! such draws once, at the world's first frame, and behind a world's worth of
-//! pipelines they were dropped; that run had no lamps and no diffuse light to
-//! its end (run textures-d2, the first after a new translation; Belobug
-//! 18e57db8 found the same).
+//! Screen and first-scene passes have reserved workers. The 4 Dec 2026 RTX
+//! 4050 capture also dropped compute producers for culling and clustered
+//! lighting after spending the shared 3 s compute budget. A dispatch can
+//! provide inputs to many later draws, or run only once. Give demanded
+//! compute the same priority as screen passes and let critical passes wait
+//! independently of the ordinary per-frame budgets.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -78,12 +75,12 @@ pub(crate) struct Pending {
     retry_at: AtomicU64,
     /// This key exhausted memory inside D3D; its rebuilds share a rate limit.
     driver_oom: AtomicBool,
-    /// The first frame whose draw of this pass over the screen was dropped
+    /// The first frame whose use of this critical pass was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
-    screen_dropped: AtomicU64,
+    critical_dropped: AtomicU64,
     /// Draws dropped while it was not made yet ([`most_dropped`]).
     dropped_draws: AtomicU64,
-    /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
+    /// A non-critical graphics pipeline whose longer wait ran out.
     ran_out: AtomicBool,
     /// What this pipeline was waited for so far, in milliseconds
     /// ([`wait_once`]): its draws stop waiting once its once-cap is spent.
@@ -388,7 +385,7 @@ impl Pending {
             was_unasked: AtomicBool::new(false),
             was_early_compute: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
-            screen_dropped: AtomicU64::new(u64::MAX),
+            critical_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             waited_ms: AtomicU64::new(0),
@@ -412,10 +409,21 @@ impl Pending {
         &self.key
     }
 
-    /// Whether it goes to the screen list and waits up to the screen's
-    /// budget.
+    /// Whether it waits up to the longer graphics budget.
     fn waits_as_screen(&self) -> bool {
         (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
+    }
+
+    /// Compute inputs may have no fallback, even when individual dispatches
+    /// look cheap. The known long RT resolves retain their bounded waits.
+    fn critical(&self) -> bool {
+        (self.screen && screens_first())
+            || (self.graphics.is_none() && !self.shaders.is_empty() && !self.long
+                && compute_wait_budget().is_some() && !big_aside(self))
+    }
+
+    fn early_screen(&self) -> bool {
+        self.scene_input || (self.screen && screens_first() && screen_early())
     }
 
     fn make(&self) {
@@ -587,8 +595,9 @@ fn wait_budget() -> Duration {
     })
 }
 
-/// As [`wait_budget`], for passes over the screen (`DARNER_SCREEN_WAIT_MS`,
-/// 10 s; 0: like the others). Below the title's 30 s watchdog.
+/// `DARNER_SCREEN_WAIT_MS`: 10 s per critical graphics pass, or per frame
+/// for the other draws using the longer budget. At 0 they use the ordinary
+/// graphics budget. Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -677,9 +686,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
-        let compute_budget = (p.graphics.is_none() && compute_waits())
-            .then(compute_waits_most)
-            .filter(|budget| !budget.is_zero());
+        let compute_budget = if p.graphics.is_none() { compute_wait_budget() } else { None };
+        let critical = p.critical();
         start(p, REQUESTED, compute_budget.is_none());
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
@@ -687,7 +695,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             if big_aside(p) {
                 dropped(p, frame);
             } else {
-                let frame = if let Some(budget) = compute_budget {
+                let frame = if critical {
+                    wait_critical(p);
+                    frame
+                } else if let Some(budget) = compute_budget {
                     wait_compute(p, frame, budget);
                     frame
                 } else {
@@ -703,9 +714,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
+        if critical && p.made.get().is_none() {
+            critical_dropped(p, frame);
+        }
     }
-    if p.screen && p.screen_dropped.load(Ordering::Relaxed) != u64::MAX {
-        screen_drawn(p);
+    if p.critical_dropped.load(Ordering::Relaxed) != u64::MAX {
+        critical_used(p);
     }
     p.made.get()?.as_ref()
 }
@@ -819,9 +833,7 @@ fn dropped(p: &Arc<Pending>, frame: u64) {
     }
 }
 
-/// Whether a dispatch waits for its compute pipeline until it is made,
-/// whatever the frame's budget ([`wait_budget`]); a draw still waits within
-/// the budget and is dropped while its pipeline is not there.
+/// The shared wait budget for non-critical compute pipelines.
 ///
 /// A dropped draw is drawn again in the next frame. A dropped dispatch may
 /// not be: the title runs some compute passes once, when a scene changes
@@ -830,9 +842,9 @@ fn dropped(p: &Arc<Pending>, frame: u64) {
 /// first time took 4.4 s to make on a 16 GB machine; its one dispatch was
 /// dropped after the half second of budget, and the windows of the room
 /// before stayed blended over the whole picture for minutes (run 195).
-/// The larger budget gives these dispatches time to get their pipeline from a
-/// worker. In the 4 Dec 2026 RTX 4050 capture, compute waits reached 4.8
-/// and 6.5 s with the 3 s budget. In a cold prologue the watchdog can end
+/// Critical dispatches wait separately ([`wait_critical`]). The shared
+/// budget still limits known long resolves so they do not hold a frame
+/// while the driver compiles them. In a cold prologue the watchdog can end
 /// the game after a 30 s stall (#1031, #1428).
 /// The worker can finish its build after the wait ends.
 /// `DARNER_PIPELINE_COMPUTE_WAIT=0` or
@@ -918,6 +930,10 @@ fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Durati
 fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
+}
+
+fn compute_wait_budget() -> Option<Duration> {
+    compute_waits().then(compute_waits_most).filter(|budget| !budget.is_zero())
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -1119,10 +1135,9 @@ fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+    if !p.shaders.is_empty() && (p.early_screen() || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, if p.scene_input { REQUESTED } else { EARLY }, true);
+        start(p, EARLY, true);
     }
 }
 
@@ -1194,8 +1209,8 @@ fn boost(p: &Pending, up: bool) {
     }
 }
 
-/// When a frame last reached our window, in microseconds from [`EPOCH`]
-/// plus one (0: none yet), for [`held_room`].
+/// When a frame last reached our window, or the first critical wait before
+/// that, in microseconds from [`EPOCH`] plus one (0: neither yet).
 static PRESENTED_US: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// The present whose held frame was told of (one line per held frame).
@@ -1207,10 +1222,10 @@ fn since_epoch_us() -> u64 {
 
 /// A frame reached our window.
 pub(crate) fn presented() {
-    if held_limit().is_some() {
-        PRESENTED_US.store(since_epoch_us() + 1, Ordering::Relaxed);
-    }
+    PRESENTED_US.store(since_epoch_us() + 1, Ordering::Relaxed);
 }
+
+const HELD_DEFAULT: Duration = Duration::from_secs(20);
 
 /// How long the title may go without a present before pipeline waits stop
 /// (`DARNER_HELD_FRAME_MS`, off by default). The title's GPU watchdog (the
@@ -1224,7 +1239,7 @@ fn held_limit() -> Option<Duration> {
         // With every draw waiting ([`wait_all`]): 20 s unless set.
         let millis = match std::env::var("DARNER_HELD_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             Some(ms) => ms,
-            None if wait_all() => 20_000,
+            None if wait_all() => HELD_DEFAULT.as_millis() as u64,
             None => return None,
         };
         tracing::info!(millis, "pipeline waits stop once a frame is held this long");
@@ -1232,10 +1247,13 @@ fn held_limit() -> Option<Duration> {
     })
 }
 
-/// What is left of [`held_limit`] since the last present (`None`: no limit,
-/// or nothing presented yet). Past it, says so once for that present.
+/// What is left of [`held_limit`] in the current hold (`None`: no limit or
+/// no starting time). Past it, says so once for that hold.
 fn held_room() -> Option<Duration> {
-    let limit = held_limit()?;
+    held_room_for(held_limit()?)
+}
+
+fn held_room_for(limit: Duration) -> Option<Duration> {
     let at = PRESENTED_US.load(Ordering::Relaxed);
     if at == 0 {
         return None;
@@ -1246,7 +1264,7 @@ fn held_room() -> Option<Duration> {
         tracing::warn!(
             held_ms = held.as_millis() as u64,
             still_being_made = waiting(),
-            "a frame held past DARNER_HELD_FRAME_MS: its draws do not wait for pipelines until the next present"
+            "a frame reached its held-frame pipeline wait limit"
         );
     }
     Some(room)
@@ -1265,12 +1283,8 @@ fn wait_free_only() -> bool {
     *ON.get_or_init(|| std::env::var_os("DARNER_PIPELINE_WAIT_FREE").is_some_and(|v| v == "1"))
 }
 
-/// Whether a pass over the screen whose wait ran out once is not waited for
-/// again: its draws are dropped until a worker has made it, as other draws'
-/// are past their budget. In one run's world loading every screen wait that
-/// reached the 10 s budget ended without the pipeline (55 waits, 550 s) and
-/// 34 of the 43 waits after such a one ran out again, while every wait under
-/// 5 s got its pipeline. `DARNER_SCREEN_WAIT_ONCE=1`; off by default.
+/// `DARNER_SCREEN_WAIT_ONCE=1`: non-critical graphics pipelines that spent
+/// their longer wait are dropped until a worker has made them. Off by default.
 fn screen_wait_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
@@ -1479,7 +1493,9 @@ fn wait_on_worker(p: &Pending, started: Instant, budget: Duration) -> (bool, Dur
     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
         boost(p, true);
     }
-    if waited_first() && p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.expedited.load(Ordering::Relaxed) {
+    if p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.critical()
+        && waited_first() && !p.expedited.load(Ordering::Relaxed)
+    {
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).expedite(p);
     }
     let timed_out = wait_for_pipeline(p, started, budget);
@@ -1491,6 +1507,47 @@ fn wait_on_worker(p: &Pending, started: Instant, budget: Duration) -> (bool, Dur
         crate::bench::PIPELINE_WAITS.record(elapsed, p.made.get().is_some_and(Option::is_some));
     }
     (timed_out, elapsed)
+}
+
+/// Ordinary draws and dispatches cannot spend a critical pass's wait. Limit
+/// it by wall time since the last present to leave room for the watchdog.
+fn wait_critical(p: &Pending) {
+    if p.made.get().is_some() || p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+        return;
+    }
+    if PRESENTED_US.load(Ordering::Relaxed) == 0 {
+        let _ = PRESENTED_US.compare_exchange(0, since_epoch_us() + 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    let limit = held_limit().unwrap_or(HELD_DEFAULT);
+    let budget = if p.graphics.is_some() { screen_budget() } else { limit };
+    let left = budget.min(held_room_for(limit).unwrap_or(limit));
+    if !left.is_zero() {
+        let started = Instant::now();
+        let _priority = CriticalWait::begin();
+        wait_on_worker(p, started, left);
+    }
+}
+
+/// A recording thread is waiting on a critical build. Keep workers from
+/// claiming more background jobs that would compete for driver admission
+/// while free physical memory only allows one compile at a time.
+struct CriticalWait;
+
+impl CriticalWait {
+    fn begin() -> Self {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).critical_waits += 1;
+        Self
+    }
+}
+
+impl Drop for CriticalWait {
+    fn drop(&mut self) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.critical_waits -= 1;
+        if queue.critical_waits == 0 {
+            AVAILABLE.notify_all();
+        }
+    }
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -1562,7 +1619,7 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             shaders = ?p.shaders,
-            "a pass over the screen ran out its wait: later frames draw without it until it is made (DARNER_SCREEN_WAIT_ONCE)"
+            "a graphics pipeline ran out its longer wait (DARNER_SCREEN_WAIT_ONCE)"
         );
     }
     if screen && waited > Duration::from_millis(500) {
@@ -1573,11 +1630,8 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
             formats = ?target_formats(p),
             character = p.character,
             shaders = ?p.shaders,
-            "a pass over the screen was waited for (DARNER_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+            "a graphics pipeline used the longer wait budget"
         );
-    }
-    if screen && p.made.get().is_none() {
-        let _ = p.screen_dropped.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
     }
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -1602,22 +1656,28 @@ fn target_formats(p: &Pending) -> &[DXGI_FORMAT] {
     p.graphics.as_ref().map_or(&[], |g| &g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize])
 }
 
-/// Logs the first draw of a pass over the screen that finds its pipeline
-/// made after a frame had dropped it: whether the title draws such a pass
-/// again or only once (a lighting table filled once and never again).
 #[cold]
-fn screen_drawn(p: &Pending) {
+fn critical_dropped(p: &Pending, frame: u64) {
+    if p.critical_dropped.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::warn!(frame, key = %p.key, shaders = ?p.shaders,
+            memory_deferred = p.retry_waits(), "critical pass dropped while its pipeline was pending");
+    }
+}
+
+/// Whether the title uses a critical pass again after dropping it.
+#[cold]
+fn critical_used(p: &Pending) {
     if p.made.get().is_none_or(Option::is_none) {
         return;
     }
-    let first = p.screen_dropped.swap(u64::MAX, Ordering::Relaxed);
+    let first = p.critical_dropped.swap(u64::MAX, Ordering::Relaxed);
     if first != u64::MAX {
         tracing::info!(
             dropped_at = first,
             frame = crate::frame::current(),
             formats = ?target_formats(p),
             shaders = ?p.shaders,
-            "a pass over the screen dropped after its wait is drawn"
+            "a critical pass dropped earlier now has its pipeline"
         );
     }
 }
@@ -1729,8 +1789,12 @@ fn longest(list: &mut VecDeque<Arc<Pending>>, ms: impl Fn(&str) -> u64) -> Optio
 }
 
 struct Queue {
-    /// Requested passes over the screen: before all others, and the only ones
-    /// [`SCREEN_WORKERS`] take.
+    /// Demanded screen and compute passes, before speculative screen work.
+    critical: VecDeque<Arc<Pending>>,
+    /// Recording threads waiting on critical builds.
+    critical_waits: usize,
+    /// Screen and first-scene passes queued at creation. The reserved
+    /// workers take only these two lists.
     screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
@@ -1762,6 +1826,8 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            critical: VecDeque::new(),
+            critical_waits: 0,
             screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
@@ -1789,7 +1855,7 @@ impl Queue {
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let slow = slow_limit() != usize::MAX
             && super::library::slow(&p.key)
-            && !(p.screen && screen_early());
+            && !p.early_screen();
         self.push_as(p, priority, slow)
     }
 
@@ -1805,15 +1871,17 @@ impl Queue {
         if priority == REQUESTED || !slow {
             self.others_at = Some(Instant::now());
         }
-        if p.screen && screens_first() && screen_early() {
-            // In the screen list since its creation.
-            if prev == NOT_QUEUED {
-                self.screen.push_back(p.clone());
-            }
-        } else if priority == REQUESTED && p.waits_as_screen() {
-            self.screen.push_back(p.clone());
+        if priority == REQUESTED && prev == EARLY && p.early_screen()
+            && let Some(at) = self.screen.iter().position(|q| Arc::ptr_eq(q, p))
+        {
+            self.screen.remove(at);
+        }
+        if priority == REQUESTED && p.critical() {
+            self.critical.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if p.early_screen() {
+            self.screen.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
         } else {
@@ -1831,23 +1899,14 @@ impl Queue {
     /// held for waited behind the requests of earlier frames (a scene left
     /// already, or hundreds at a cold start), its budget spent before a worker
     /// even began it. Whether it moved.
-    ///
-    /// One waited for as a pass over the screen (every draw, while
-    /// [`wait_all`] is on) goes to the front of the screen list instead:
-    /// passes over the screen still go before everything else.
     fn expedite(&mut self, p: &Pending) -> bool {
         if p.queue_state.load(Ordering::Relaxed) != REQUESTED || p.expedited.swap(true, Ordering::Relaxed) {
             return false;
         }
         let is = |q: &Arc<Pending>| std::ptr::eq(Arc::as_ptr(q), p);
-        if let Some(at) = self.requested.iter().position(is) {
-            let p = self.requested.remove(at).expect("in the list");
-            self.blocked.push_back(p);
-            return true;
-        }
-        let Some(at) = self.screen.iter().position(is) else { return false };
-        let p = self.screen.remove(at).expect("in the list");
-        self.screen.push_front(p);
+        let Some(at) = self.requested.iter().position(is) else { return false };
+        let p = self.requested.remove(at).expect("in the list");
+        self.blocked.push_back(p);
         true
     }
 
@@ -1894,7 +1953,13 @@ impl Queue {
             let at = list.iter().position(|p| p.graphics.is_some() && p.queue_state.load(Ordering::Relaxed) == EARLY)?;
             list.remove(at)
         };
-        let mut p = self.screen.pop_front();
+        let mut p = self.critical.pop_front();
+        if p.is_none() && self.critical_waits != 0 {
+            return None;
+        }
+        if p.is_none() {
+            p = self.screen.pop_front();
+        }
         let mut unasked = false;
         if p.is_none() && !screens_only {
             p = self.blocked.pop_front();
@@ -2198,7 +2263,11 @@ fn workers() -> bool {
         // pool known before any of them consults the scheduling caps.
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let mut general = 0;
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let screens = if screens_first() || compute_wait_budget().is_some() {
+            SCREEN_WORKERS
+        } else {
+            0
+        };
         for i in 0..workers + screens + asked_workers() {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
@@ -3116,22 +3185,71 @@ mod tests {
         assert_eq!(taken, ["e", "c", "a", "d"]);
     }
 
-    /// Passes over the screen go before all others, and workers of their own
-    /// take nothing else.
     #[test]
-    fn passes_over_the_screen_go_first() {
-        let of = |screen| {
-            let mut p = Pending::new(Vec::new(), None);
-            p.screen = screen;
-            Arc::new(p)
-        };
-        let (world, screen) = (of(false), of(true));
+    fn demanded_critical_passes_go_before_prewarms_and_waiting_mesh_draws() {
+        if !screens_first() || !screen_early() || compute_wait_budget().is_none() {
+            return;
+        }
+        let world = Arc::new(of_shaders(&["world-vs", "world-ps"], false, 3));
+        let warm = Arc::new(of_shaders(&["screen-vs", "warm-ps"], true, 3));
+        let screen = Arc::new(of_shaders(&["screen-vs", "demanded-ps"], true, 3));
+        let compute = Arc::new(of_shaders(&["scene-compute"], false, 3));
+        let mut long = of_shaders(&["long-compute"], false, 3);
+        long.long = true;
+        let long = Arc::new(long);
         let mut queue = Queue::new();
+
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
-        assert_eq!(queue.push(&screen, REQUESTED), Some(true));
+        assert!(queue.expedite(&world));
+        assert_eq!(queue.push(&long, REQUESTED), Some(true));
+        assert!(queue.expedite(&long));
+        assert!(queue.pop(true, 1).is_none(), "reserved workers stay free of background work");
+
+        assert_eq!(queue.push(&warm, EARLY), Some(true));
+        assert_eq!(queue.push(&screen, EARLY), Some(true));
+        assert_eq!(queue.push(&compute, EARLY), Some(true));
+        assert_eq!(queue.push(&compute, REQUESTED), Some(false));
+        assert_eq!(queue.push(&screen, REQUESTED), Some(false));
+
+        queue.critical_waits = 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &compute));
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
+        assert!(queue.pop(false, 1).is_none(), "other jobs must not take driver turns while critical work is awaited");
+        assert!(queue.pop(true, 1).is_none());
+        queue.critical_waits = 0;
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &warm));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
+        assert!(queue.pop(false, 1).is_none(), "promoted jobs are only claimed once");
+    }
+
+    #[test]
+    fn a_critical_graphics_pass_can_wait_after_the_longer_graphics_wait_is_spent() {
+        if !screens_first() {
+            return;
+        }
+        let p = Arc::new(of_shaders(&["screen-vs", "screen-ps"], true, 3));
+        p.used.store(true, Ordering::Relaxed);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.ran_out.store(true, Ordering::Relaxed);
+
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                assert!(ready(&p).is_none());
+            });
+            let started = Instant::now();
+            while p.waiters.load(Ordering::SeqCst) == 0
+                && !waiter.is_finished()
+                && started.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let waiting = p.waiters.load(Ordering::SeqCst) != 0;
+            p.make_with(|_| None);
+            waiter.join().unwrap();
+            assert!(waiting, "the critical pass waits for its worker");
+        });
     }
 
     #[test]
@@ -3489,25 +3607,6 @@ mod tests {
         assert!(queue.expedite(&a));
         // A worker of what draws wait on alone takes it too.
         assert!(Arc::ptr_eq(&queue.pop_in(false, true, 1).unwrap(), &a));
-        // Waited for as a pass over the screen (every draw, with
-        // DARNER_PIPELINE_WAIT_ALL): to the front of the screen list.
-        let screen = || {
-            let mut p = Pending::new(Vec::new(), None);
-            p.screen = true;
-            Arc::new(p)
-        };
-        if !screens_first() {
-            return;
-        }
-        let (s1, s2, s3) = (screen(), screen(), screen());
-        for p in [&s1, &s2, &s3] {
-            assert_eq!(queue.push_as(p, REQUESTED, false), Some(true));
-        }
-        assert!(queue.expedite(&s3));
-        assert!(!queue.expedite(&s3), "once");
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &s3));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &s1));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &s2));
     }
 
     /// The worker making a pipeline whose draws are dropped keeps the title's
