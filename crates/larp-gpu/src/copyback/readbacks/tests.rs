@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
-const SIZE: usize = 64 * 1024;
+const SIZE: usize = 256 * 1024;
 const TAIL: usize = SIZE - 4;
 const HEADWORD: [u8; 4] = 0x1122_3344u32.to_le_bytes();
 const TAILWORD: [u8; 4] = 0x5566_7788u32.to_le_bytes();
@@ -133,7 +133,7 @@ fn run_writes(
 ) {
     // The test fixture initializes the GPU gap but declares only the
     // subsequent GPU writes as part of the production readback submission.
-    let seed = upload(host, &[0x11; SIZE]);
+    let seed = upload(host, &vec![0x11; SIZE]);
     let init = host.new_list().unwrap();
     // SAFETY: the open list and both buffers are live and hold SIZE bytes.
     unsafe {
@@ -143,7 +143,7 @@ fn run_writes(
     init.close();
     gpu_finished(host, queue, &[Some(init.list.cast().unwrap())]);
 
-    let mut payload = [0x42; SIZE];
+    let mut payload = vec![0x42; SIZE];
     payload[..4].copy_from_slice(&HEADWORD);
     payload[TAIL..].copy_from_slice(&TAILWORD);
     let source = upload(host, &payload);
@@ -172,7 +172,9 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
+    let before = EVER[BUFFER_BYTES].load(Relaxed);
     let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    assert_eq!(EVER[BUFFER_BYTES].load(Relaxed) - before, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
     commands.push(Some(behind));
     gpu_finished(host, queue, &commands);
@@ -285,6 +287,9 @@ fn readback_write_ranges_on_hardware() {
     let mut joined_expected = vec![0x7e; SIZE];
     joined_expected[..16].fill(0x42);
     joined_expected[..4].copy_from_slice(&HEADWORD);
+    let tail_only = &[&[LAST][..]][..];
+    let mut tail_expected = vec![0x7e; SIZE];
+    tail_expected[TAIL..].copy_from_slice(&TAILWORD);
 
     for (i, (name, writes, wanted, cpu_range, bytes)) in [
         (
@@ -308,6 +313,7 @@ fn readback_write_ranges_on_hardware() {
             16..SIZE,
             16,
         ),
+        ("tail write with packed staging", tail_only, &tail_expected, 0..TAIL, 4),
     ]
     .into_iter()
     .enumerate()
@@ -358,7 +364,7 @@ fn readback_write_ranges_on_hardware() {
     let before = counts();
     let seq = old_rb.seq.load(Relaxed);
     let mut new = None;
-    run_writes(host, &queue, &old, same_list, 7, || {
+    run_writes(host, &queue, &old, same_list, 9, || {
         assert_eq!(old_rb.in_air.lock().unwrap().len(), 1);
         guest.release();
         guest.fill(0..SIZE, 0xa5);
