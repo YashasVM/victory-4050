@@ -167,11 +167,12 @@
 //! use does not fall at once, and dropping while it is above a limit
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
 //! textures went in six seconds with the use unchanged, and nothing was
-//! kept after). Looked
-//! at once a frame, where a texture is kept or a submission is sent
-//! ([`submission`]); the bytes dropped count as free until their textures
-//! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
-//! counts as before.
+//! kept after). On low budgets the cache is discarded at the target so
+//! empty heaps can go back to the system. The budget is checked once a
+//! frame, and also when a texture would need a new heap past the target.
+//! The bytes dropped count as free until their textures can have gone.
+//! Only textures with no users are dropped. The title's pool count never
+//! holds a kept texture: the release counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -1591,7 +1592,9 @@ struct Store {
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: u64,
+    looked: Option<u64>,
+    /// Discard new cache entries for the rest of a frame under pressure.
+    purge: bool,
 }
 
 impl Store {
@@ -1663,41 +1666,50 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim();
+        self.trim(0);
     }
 
     /// Drops kept textures, least recently kept first, until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
-    fn trim(&mut self) {
+    /// is kept. `growth` bypasses the frame check when an allocation
+    /// has already failed to find room in the heaps it can use.
+    fn trim(&mut self, growth: u64) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        if growth == 0 && self.looked == Some(frame) {
+            if self.purge {
+                while self.drop_oldest(frame).is_some() {}
+            }
             return;
         }
-        self.looked = frame;
-        let Some(f) = crate::cardmem::figures() else {
+        let (figures, [heaps, taken]) = crate::cardmem::texture_memory();
+        if self.looked != Some(frame) {
+            let finished = crate::host::finished();
+            self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+            self.looked = Some(frame);
+        }
+        if figures.is_none() {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
+        }
+        let keep = figures.filter(|f| !crate::cardmem::low(f.budget) || f.used < f.target());
+        self.purge = keep.is_none();
+        let Some(f) = keep else {
             while self.drop_oldest(frame).is_some() {}
             return;
         };
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        let reserve_shortfall = f.free_space_goal().saturating_sub(heaps.saturating_sub(taken));
+        // Free space in other pools or split into smaller holes cannot
+        // serve this allocation. Allow an extra trim of up to one heap.
+        let allocation_shortfall = if growth > f.growth_room() { growth } else { 0 };
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
-            return;
-        }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let mut remaining = reserve_shortfall.max(allocation_shortfall).saturating_sub(going);
+        while remaining > 0 {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            remaining = remaining.saturating_sub(bytes);
         }
     }
 
@@ -1707,7 +1719,12 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let started = crate::host::started();
+        if let Some(g) = self.going.back_mut().filter(|g| g.0 == started && g.1 == frame) {
+            g.2 += s.bytes;
+        } else {
+            self.going.push_back((started, frame, s.bytes));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -1725,7 +1742,22 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    with_mips(|m| m.store.trim(0));
+}
+
+/// The allocator has no suitable free piece. This path can run while a
+/// texture or descriptor lock is held, so it tries the handles' lock
+/// without waiting. Release and submission also check for pressure.
+pub(crate) fn trim_for_allocation(growth: u64) {
+    use std::sync::TryLockError;
+    let mut mips = match MIPS.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    if let Some(m) = mips.as_mut() {
+        m.store.trim(growth);
+    }
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2673,7 +2705,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        f.free_space_goal() >> 20
                     )
                 });
                 format!(

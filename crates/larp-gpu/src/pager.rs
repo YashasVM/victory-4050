@@ -126,9 +126,8 @@ const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
-/// The pool budget the launch asked for, in bytes; 0 for the title's own
-/// ([`install`], [`lower_budget`]).
-static ASKED: AtomicU64 = AtomicU64::new(0);
+/// The pool budget the launch asked for, in bytes ([`install`], [`lower_budget`]).
+static ASKED: OnceLock<Option<u64>> = OnceLock::new();
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -162,12 +161,13 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
-    ASKED.store(budget.unwrap_or(0), Relaxed);
+    let _ = ASKED.set(budget);
 }
 
-/// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// The launch budget (`larp run --stream-budget`) or the automatic budget
+/// for a small card takes the place of the title's, with the category
+/// budgets lowered in its ratio. `LARP_AUTO_STREAM_BUDGET=0` disables the
+/// automatic choice.
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -187,7 +187,15 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let manual = ASKED.get().copied().flatten();
+    let automatic = if manual.is_none() && std::env::var("LARP_AUTO_STREAM_BUDGET").as_deref() != Ok("0") {
+        // `policy_budget` initializes the same host the renderer uses if the
+        // title opens its pager before creating its device.
+        crate::cardmem::policy_budget().and_then(|card| crate::cardmem::stream_budget(card).map(|stream| (card, stream)))
+    } else {
+        None
+    };
+    let asked = whole_pages(manual.or_else(|| automatic.map(|(_, stream)| stream)).unwrap_or(0));
     if asked == 0 {
         return;
     }
@@ -195,11 +203,13 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     if own == 0 || asked >= own {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
-        );
+        if manual.is_some() {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            );
+        }
         return;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
@@ -210,7 +220,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = scale_budget(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -218,12 +228,34 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MiB to {} MiB ({}), its category budgets from {} MiB to {} MiB",
         own >> 20,
         asked >> 20,
+        automatic.map_or_else(|| "--stream-budget".to_owned(), |(card, _)| format!("automatic, {} MiB card budget", card >> 20)),
         mb(0),
         mb(1)
     );
+}
+
+fn whole_pages(bytes: u64) -> u64 {
+    bytes & !(PAGE as u64 - 1)
+}
+
+fn scale_budget(bytes: u64, asked: u64, own: u64) -> u64 {
+    whole_pages((u128::from(bytes) * u128::from(asked) / u128::from(own)) as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_budget_scales_categories_in_whole_pages() {
+    let page = PAGE as u64;
+    let own = 6 << 30;
+    let asked = whole_pages(crate::cardmem::stream_budget(5400 << 20).unwrap());
+    assert_eq!(asked, 1620 << 20);
+    assert_eq!(scale_budget(0, asked, own), 0);
+    assert_eq!(scale_budget(own, asked, own), asked);
+    assert_eq!(scale_budget(51 * page, asked, own), 13 * page);
+    assert_eq!(scale_budget(1 << 30, asked, own), 270 << 20);
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
