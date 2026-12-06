@@ -118,6 +118,8 @@ mod pickwatch;
 mod texlevels;
 mod tdr;
 mod texture;
+#[cfg(test)]
+mod vram_audit_tests;
 mod titleviews;
 pub mod planes;
 mod stall;

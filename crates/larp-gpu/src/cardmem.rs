@@ -136,7 +136,7 @@ impl Figures {
         self.target().saturating_sub(self.used)
     }
 
-    fn placement_limit(&self) -> u64 {
+    pub(crate) fn placement_limit(&self) -> u64 {
         if low(self.budget) { self.budget / 100 * 35 } else { self.budget / 10 * 8 }
     }
 }

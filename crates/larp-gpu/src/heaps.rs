@@ -58,8 +58,8 @@ use crate::cardmem::Figures;
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
-const HEAP: u64 = 128 << 20;
-const LOW_CARD_HEAP: u64 = 32 << 20;
+pub(crate) const HEAP: u64 = 128 << 20;
+pub(crate) const LOW_CARD_HEAP: u64 = 32 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;

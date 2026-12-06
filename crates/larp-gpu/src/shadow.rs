@@ -225,7 +225,7 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 ///
 /// Smaller cards keep their card mirrors for larger buffers, so medium
 /// buffers leave room for the title's textures and targets.
-fn card_limits(low_budget: bool, override_bytes: Option<u64>) -> (u64, u64) {
+pub(crate) fn card_limits(low_budget: bool, override_bytes: Option<u64>) -> (u64, u64) {
     let (least, most) = if low_budget { (8 << 20, 384 << 20) } else { (1 << 20, 1024 << 20) };
     (least, override_bytes.unwrap_or(most))
 }

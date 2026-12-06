@@ -88,7 +88,7 @@ pub(crate) fn small_budget(figures: crate::cardmem::Figures) -> bool {
 
 /// Keep idle mappings for reuse when there is headroom. Under pressure the
 /// oldest idle chunks become eligible sooner, including ones already queued.
-fn idle_delay(figures: Option<crate::cardmem::Figures>) -> u64 {
+pub(crate) fn idle_delay(figures: Option<crate::cardmem::Figures>) -> u64 {
     match figures.filter(|f| f.budget > 0) {
         Some(f) if f.used.saturating_add(NEAR_TARGET) >= f.target() => PRESSURE_IDLE_US,
         Some(f) if small_budget(f) => SMALL_IDLE_US,

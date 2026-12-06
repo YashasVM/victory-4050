@@ -70,7 +70,7 @@ unsafe extern "C" {
 
 /// Choose fixed block sizes once, when the pools are created. Smaller
 /// blocks let a pool give back memory in smaller increments as it empties.
-fn block_sizes(budget: Option<u64>) -> [u64; 2] {
+pub(crate) fn block_sizes(budget: Option<u64>) -> [u64; 2] {
     match budget {
         Some(bytes) if crate::cardmem::low(bytes) => [16 << 20, 8 << 20],
         Some(bytes) if bytes < 10 << 30 => [32 << 20, 16 << 20],
