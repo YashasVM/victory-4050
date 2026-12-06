@@ -229,11 +229,11 @@ pub(crate) fn behind(
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
-    let buffer_copies = readbacks::copies(host, runs, number);
+    let frame = crate::frame::current();
+    let buffer_copies = readbacks::copies(host, runs, number, frame);
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
-    let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
     for (_, copy) in &kept {

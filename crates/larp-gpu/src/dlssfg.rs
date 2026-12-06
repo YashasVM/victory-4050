@@ -239,7 +239,11 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    let previous = ASKED.swap(count.min(MOST_GENERATED), Relaxed);
+    if count == 0 && previous != 0 {
+        forget_inputs();
+        crate::hudless::clear();
+    }
     wanted().1
 }
 
@@ -516,15 +520,19 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+struct CapturedInputs {
+    copies: Option<Arc<InputCopies>>,
+    /// Inputs by title list, until that list is submitted.
+    pending: Vec<(usize, Inputs)>,
+    /// The inputs last submitted, until a present takes them.
+    submitted: Option<Inputs>,
+    /// Changes at disable and resize, while other threads may be recording copies.
+    epoch: u64,
+}
 
-/// Inputs by the title list their dispatch was recorded into, until that
-/// list is submitted; and whether there are any.
-static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
+static CAPTURED: Mutex<CapturedInputs> =
+    Mutex::new(CapturedInputs { copies: None, pending: Vec::new(), submitted: None, epoch: 0 });
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
-
-/// The inputs of the dispatch last submitted, until a present takes them.
-static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
@@ -577,13 +585,17 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 
 /// Our copies for a depth and a motion vector texture of the title: the
 /// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(Arc<InputCopies>, u64)> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    let mut captured = held(&CAPTURED);
+    if !wants_inputs() {
+        return None;
     }
+    if let Some(copies) = captured.copies.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+        return Some((copies.clone(), captured.epoch));
+    }
+    captured.copies = None;
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -602,8 +614,12 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
-    Some(made)
+    captured.copies = Some(made.clone());
+    Some((made, captured.epoch))
+}
+
+fn wants_inputs() -> bool {
+    asked() != 0 && (generated_each() != 0 || crate::slfg::live())
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
@@ -611,14 +627,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if !wants_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some((copies, epoch)) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -655,7 +671,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
     let key = title_list as usize;
-    let mut pending = held(&PENDING);
+    let mut captured = held(&CAPTURED);
+    if captured.epoch != epoch || !wants_inputs() {
+        return;
+    }
+    let pending = &mut captured.pending;
     // A list recorded again without having been submitted, and lists the
     // title threw away.
     pending.retain(|(k, _)| *k != key);
@@ -674,17 +694,16 @@ pub(crate) fn submitted(lists: &[This]) {
     if !PENDING_ANY.load(Relaxed) {
         return;
     }
-    let mut pending = held(&PENDING);
+    let mut captured = held(&CAPTURED);
     for &list in lists {
-        if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
-            let mut submitted = held(&SUBMITTED);
+        if let Some(i) = captured.pending.iter().position(|(k, _)| *k == list as usize) {
+            let (_, mut inputs) = captured.pending.remove(i);
             // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+            inputs.reset |= captured.submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            captured.submitted = Some(inputs);
         }
     }
-    PENDING_ANY.store(!pending.is_empty(), Relaxed);
+    PENDING_ANY.store(!captured.pending.is_empty(), Relaxed);
 }
 
 type M4 = [[f64; 4]; 4];
@@ -1036,7 +1055,16 @@ impl Presenting {
 
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        // SAFETY: our fence.
+        if self.sent > unsafe { self.fence.GetCompletedValue() } {
+            self.retiring.push((self.sent, thing));
+        }
+    }
+
+    fn reap(&mut self) {
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        self.retiring.retain(|(value, _)| *value > finished);
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -1093,11 +1121,8 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
-        if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
-        }
         if ran {
+            self.retire(Box::new((pictures, panel)));
             self.present();
         }
     }
@@ -1142,8 +1167,12 @@ impl Presenting {
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key
+                && p.generated.len() == count
+                && p.over_for == over_for
+                && p.over.iter().zip(over).all(|((_, viewed), plane)| *viewed == plane.1)
+        })
         {
             return Some(p.clone());
         }
@@ -1158,23 +1187,31 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let old = self.pictures.take().filter(|p| p.made_for == key);
+        let (kept, mut generated) = old.as_ref().map_or((None, Vec::new()), |p| {
+            (Some(p.kept.clone()), p.generated.iter().take(count).cloned().collect())
+        });
+        let kept = kept.or_else(|| texture(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..desc }, PICTURE_REST))?;
+        for _ in generated.len()..count {
+            generated.push(texture(&desc, PICTURE_REST)?);
+        }
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
             .into_iter()
             .zip(over)
-            .map(|(mut desc, plane)| {
+            .enumerate()
+            .map(|(i, (mut desc, plane))| {
+                if let Some(p) = old.as_ref().filter(|p| p.over_for.get(i) == Some(&over_for[i])) {
+                    return Some((p.over[i].0.clone(), plane.1));
+                }
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
-            self.retire(Box::new(old));
-        }
+        self.pictures = Some(made.clone());
         Some(made)
     }
 }
@@ -1410,10 +1447,14 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    held(&PENDING).clear();
+    let mut captured = held(&CAPTURED);
+    captured.epoch = captured.epoch.wrapping_add(1);
+    captured.pending.clear();
+    captured.submitted = None;
+    captured.copies = None;
     PENDING_ANY.store(false, Relaxed);
-    *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    drop(captured);
+    *held(&SL_EARLIER) = None;
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1431,15 +1472,16 @@ fn switch(
         return current;
     }
     if wanted == 0 {
+        GENERATED_EACH.store(0, Relaxed);
+        RUNNING.store(0, Relaxed);
+        forget_inputs();
+        crate::hudless::clear();
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
             p.wait();
         }
-        forget_inputs();
-        GENERATED_EACH.store(0, Relaxed);
-        RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
         return 0;
     }
@@ -1465,6 +1507,9 @@ fn switch(
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    if generator == Generator::Mvfg {
+        crate::hudless::clear();
+    }
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -1490,6 +1535,7 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    crate::sharpen::trim_idle();
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed
@@ -1524,7 +1570,8 @@ pub(crate) fn present(
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
         p.interval = (p.interval + step) / 2;
     }
-    let inputs = held(&SUBMITTED).take();
+    p.reap();
+    let inputs = held(&CAPTURED).submitted.take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
@@ -1582,6 +1629,12 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
+    if p.feature.as_ref().is_some_and(|feature| feature.made_for != wanted) {
+        if let Some(old) = p.feature.take() {
+            p.retire(Box::new(old));
+        }
+        p.anew = true;
+    }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
@@ -1590,13 +1643,14 @@ pub(crate) fn present(
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
+    let mut history = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    let hudless = if over.is_empty() && generator != Generator::Mvfg { hudless } else { None };
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1722,7 +1776,10 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(used) => history = used,
+                            Err(why) => failure = Some(why),
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -1743,7 +1800,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), history)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -1802,6 +1859,9 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    forget_inputs();
+    crate::hudless::clear();
+    crate::sharpen::clear_copy();
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
@@ -1810,6 +1870,13 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    p.reap();
+    if let Some(old) = p.pictures.take() {
+        p.retire(Box::new(old));
+    }
+    if let Some(old) = p.feature.take() {
+        p.retire(Box::new(old));
+    }
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -1999,7 +2066,7 @@ impl View {
 /// Streamline's frame generation; `None` without one or without a usable
 /// camera.
 pub(crate) fn for_streamline() -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
+    let inputs = held(&CAPTURED).submitted.take()?;
     let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {

@@ -60,7 +60,7 @@
 //! **Released** with its texture (the title's release of the resource
 //! object, [`forget`]) or with its item (the title's
 //! `tex_readback_item_free_copy_dest_q`, [`item_free`]), once no submission
-//! in flight copies into it ([`release`]). Nothing is kept mapped for a
+//! in flight copies into it. Nothing is kept mapped for a
 //! pointer the title may have kept: the approach keeps no mapping for old
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
@@ -195,6 +195,13 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        add(RELEASED, 1);
+        add(RELEASED_BYTES, self.size);
+    }
 }
 
 /// An item's block.
@@ -396,10 +403,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         let mut kepts = kept_mut();
         if let Some(other) = kepts.by_resource.get(&resource) {
             // Asked for on two threads at once: the first made stands.
-            let data = other.data;
-            drop(kepts);
-            release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
-            return Ok(data);
+            return Ok(other.data);
         }
         kepts.by_resource.insert(resource, k.clone());
         #[cfg(feature = "diagnostics")]
@@ -421,12 +425,13 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     Ok(data)
 }
 
-/// The title released `resource`: its buffer goes ([`release`]).
+/// The title released `resource`. Recorded copies hold the buffer through
+/// their submission's completion (`super::Back`).
 pub(crate) fn forget(resource: usize) {
     if !kept().by_resource.contains_key(&resource) {
         return;
     }
-    let k = {
+    let removed = {
         let mut kepts = kept_mut();
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
@@ -436,7 +441,7 @@ pub(crate) fn forget(resource: usize) {
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
-    release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+    drop(removed);
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
