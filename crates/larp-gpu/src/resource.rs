@@ -1550,11 +1550,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
         // A title's object at an address may be a member of the alias
         // pool, placed in its heap (`crate::poolheap`).
-        let at = match r.backing {
-            Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
-            _ => 0,
+        let pool = match r.backing {
+            Backing::Address(at) if !r.host.placed.load(Relaxed) => Some((at as usize, this as usize)),
+            _ => None,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), pool) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2184,15 +2184,15 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `crate::barriers`), with that list where the host casts, and without it
 /// (and none) where it does not or refuses it; one made for views placed in
 /// memory is the layer's own, placed in a heap in legacy state `state`.
-/// `at`: the address of a title's object at an address (0: none): one in
-/// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
+/// `pool` identifies a title object and its backing address for alias-pool
+/// placement (`crate::poolheap`). A title texture that cannot be placed is
+/// committed.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: Option<&[u32]>,
-    at: usize,
+    pool: Option<(usize, usize)>,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2271,7 +2271,7 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let in_pool = pool.and_then(|(at, object)| crate::poolheap::texture(at, object, &plain, &casts));
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2349,6 +2349,11 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
+                if d.flags & (TARGET | DEPTH) != 0 {
+                    host.residency_priority(&t, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+                } else if fills(desc) {
+                    host.residency_priority(&t, D3D12_RESIDENCY_PRIORITY_LOW);
+                }
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }
             name(&t, !casts.is_empty());
@@ -3010,7 +3015,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, None).map(|(t, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a

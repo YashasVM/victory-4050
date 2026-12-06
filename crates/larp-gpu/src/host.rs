@@ -6218,6 +6218,17 @@ impl Host {
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
     }
 
+    /// Best-effort residency hint for an allocation of this device. Pass the
+    /// backing heap for a placed resource, or the resource itself if committed.
+    pub(crate) fn residency_priority(&self, allocation: &ID3D12Pageable, priority: D3D12_RESIDENCY_PRIORITY) {
+        static DEVICE: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
+        if let Some(device) = DEVICE.get_or_init(|| self.device.cast().ok()) {
+            let allocation = Some(allocation.clone());
+            // SAFETY: one live pageable object from this device and one priority.
+            let _ = unsafe { device.SetResidencyPriority(1, &allocation, &priority) };
+        }
+    }
+
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
@@ -14114,6 +14125,9 @@ impl Host {
                 return None;
             }
         };
+        if pool == Pool::FedHeap {
+            self.residency_priority(&heap, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+        }
         crate::hostmem::heap(pool, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
