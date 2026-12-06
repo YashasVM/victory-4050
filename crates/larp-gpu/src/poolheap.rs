@@ -34,12 +34,12 @@
 //! **The layout** of a reservation is made at the first host copy asked
 //! for in it ([`texture`], [`buffer`]): each member's size and alignment
 //! from the device, the physical pages under it from `larp_hle`
-//! (`crate::regions::pool_pages`), the members packed largest first at the
-//! lowest offset where everything they would overlap shares a page with
-//! them, and a heap of what that comes to. A host whose heaps hold one kind
-//! of resource gets a heap for targets, one for other textures and one for
-//! buffers. A member made after the layout, or whose description is not
-//! the one laid out, gets memory of its own as before (counted).
+//! (`crate::regions::pool_pages`), then several orders tried to find the
+//! smallest heap. Each member goes at the lowest aligned offset where
+//! everything it overlaps shares a page with it. A host whose heaps hold
+//! one kind of resource gets separate heaps for targets, other textures
+//! and buffers. A late or changed member can use an unused gap in a heap,
+//! or gets memory of its own if none fits (counted).
 //!
 //! A placed resource holds its heap (private data), so a layout whose
 //! reservation the title freed is dropped here and its heap goes with the
@@ -52,11 +52,13 @@
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock
 //! (`crate::regions`) is taken, and `larp_hle`'s table of pages is
-//! asked without waiting for it. A place is fixed per member and nothing
-//! is reserved by asking: a copy made and let go unused (another thread's
-//! was stored first) leaves nothing behind.
+//! asked without waiting for it. A place is fixed for the layout's life,
+//! including a gap assigned on first use. Concurrent copies of the same
+//! member and description use the same place.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -64,8 +66,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -75,6 +77,8 @@ struct Member {
     /// The object (several may be made at one address; the last is the
     /// member).
     object: usize,
+    /// Distinguishes a later object reusing the same address or pointer.
+    id: u64,
     /// The end of its title memory.
     end: usize,
     /// Its host copy's description (a buffer's: its bytes on 64 KiB), and
@@ -86,9 +90,17 @@ struct Member {
 
 /// Where a member's host copy lies.
 struct Place {
+    member: u64,
     heap: usize,
     offset: u64,
     desc: D3D12_RESOURCE_DESC,
+}
+
+struct PoolHeap {
+    heap: ID3D12Heap,
+    alignment: u64,
+    /// Bytes outside every planned allocation, including its padding.
+    gaps: Vec<Range<u64>>,
 }
 
 /// A reservation's layout.
@@ -97,18 +109,18 @@ struct Layout {
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
     placement: u64,
-    heaps: Vec<ID3D12Heap>,
+    one_heap: bool,
+    heaps: Vec<Option<PoolHeap>>,
     places: HashMap<usize, Place>,
+    additional: Vec<Place>,
 }
 
 #[derive(Default)]
 struct State {
     /// By address.
     members: BTreeMap<usize, Member>,
+    next_member: u64,
     layouts: Vec<Layout>,
-    /// Reservations (with their placement) no heap could be made for: not
-    /// tried again.
-    refused: Vec<(usize, usize, u64)>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
@@ -132,7 +144,9 @@ const UNLIKE: usize = 4;
 const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
-const COUNTS: usize = 8;
+const FILLED_GAP: usize = 8;
+const FILLED_GAP_BYTES: usize = 9;
+const COUNTS: usize = 10;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -146,7 +160,11 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let mut guard = state();
+    let state = guard.get_or_insert_with(State::default);
+    let id = state.next_member;
+    state.next_member += 1;
+    state.members.insert(address, Member { object, id, end, desc, casts });
 }
 
 /// `object` at `address` ended.
@@ -161,8 +179,8 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, desc);
+pub(crate) fn texture(address: usize, object: usize, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(ID3D12Heap, u64)> {
+    let found = place(address, Some(object), desc, casts);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
@@ -172,7 +190,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
 pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
-    let found = place(address, &buffer_desc(size));
+    let found = place(address, None, &buffer_desc(size), &[]);
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -221,11 +239,19 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
 }
 
 fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
-    (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Flags)
-        == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
+    a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.Format == b.Format
+        && a.SampleDesc == b.SampleDesc
+        && a.Flags == b.Flags
+        && a.Alignment == b.Alignment
+        && a.Layout == b.Layout
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+fn place(address: usize, object: Option<usize>, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -233,44 +259,56 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+    // An unregistered request would miss the layout anyway. In particular,
+    // it must not freeze an incomplete layout before title creation ends.
+    let Some(member) = s.members.get(&address).filter(|m| object.is_none_or(|o| m.object == o)) else {
+        COUNT[LATE].fetch_add(1, Relaxed);
+        return None;
+    };
+    if member.desc.Dimension != desc.Dimension || (!casts.is_empty() && casts != &*member.casts) {
+        COUNT[UNLIKE].fetch_add(1, Relaxed);
+        return None;
+    }
+    let host = crate::host::host()?;
+    let matches = |l: &Layout| l.range == range && l.placement == placement;
+    let index = if let Some(index) = s.layouts.iter().position(matches) {
+        index
+    } else {
         // The layouts of placements before this one go, and of reservations
         // the title freed: their heaps stay with what is still placed in
         // them.
         let live = crate::regions::pool_ranges();
         s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
-        }
-        match lay_out(&s.members, range, placement) {
+        match lay_out(host, &s.members, range, placement) {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
             }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
-                s.refused.push((range.0, range.1, placement));
+            Err(Why::Empty) => {
+                COUNT[LATE].fetch_add(1, Relaxed);
                 return None;
             }
         }
-    }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
-    let Some(place) = layout.places.get(&address) else {
-        COUNT[LATE].fetch_add(1, Relaxed);
-        return None;
+        s.layouts.len() - 1
     };
-    if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
-        return None;
+    let layout = &mut s.layouts[index];
+    let planned = layout.places.get(&address).filter(|p| p.member == member.id);
+    let matches = |p: &&Place| p.member == member.id && same(&p.desc, desc);
+    if let Some(place) = planned.filter(matches).or_else(|| layout.additional.iter().find(matches)) {
+        return Some((layout.heaps[place.heap].as_ref()?.heap.clone(), place.offset));
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    let fallback = if planned.is_some() { UNLIKE } else { LATE };
+    let found = layout.place_in_gap(host, member, desc);
+    if found.is_none() {
+        COUNT[fallback].fetch_add(1, Relaxed);
+    }
+    found
 }
 
 enum Why {
     Busy,
-    NoHeap,
+    Empty,
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -285,23 +323,159 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Allocation {
+    size: u64,
+    alignment: u64,
+}
+
+fn allocation(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> Option<Allocation> {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return Some(Allocation { size: desc.Width.next_multiple_of(PAGE as u64), alignment: PAGE as u64 });
+    }
+    // SAFETY: a plain query on a live device.
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) };
+    (info.SizeInBytes != u64::MAX && info.Alignment != 0)
+        .then_some(Allocation { size: info.SizeInBytes, alignment: info.Alignment.max(PAGE as u64) })
+}
+
+fn take_gap(gaps: &mut Vec<Range<u64>>, allocation: Allocation) -> Option<u64> {
+    let (i, at, _) = gaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, gap)| {
+            let at = gap.start.next_multiple_of(allocation.alignment);
+            (at + allocation.size <= gap.end).then_some((i, at, gap.end - gap.start))
+        })
+        .min_by_key(|&(_, at, size)| (size, at))?;
+    let gap = gaps.swap_remove(i);
+    if gap.start < at {
+        gaps.push(gap.start..at);
+    }
+    if at + allocation.size < gap.end {
+        gaps.push(at + allocation.size..gap.end);
+    }
+    Some(at)
+}
+
+impl Layout {
+    fn place_in_gap(
+        &mut self,
+        host: &crate::host::Host,
+        member: &Member,
+        desc: &D3D12_RESOURCE_DESC,
+    ) -> Option<(ID3D12Heap, u64)> {
+        let index = if self.one_heap { 0 } else { kind(desc) };
+        let heap = self.heaps[index].as_mut().filter(|h| !h.gaps.is_empty())?;
+        let mut needed = allocation(host, desc)?;
+        if !member.casts.is_empty() {
+            // Only place a castable texture into a gap if its requirements
+            // can be queried. Size the gap for both variants.
+            let (size, alignment) = castable_info(host, desc, &member.casts)?;
+            needed.size = needed.size.max(size);
+            needed.alignment = needed.alignment.max(alignment);
+        }
+        if needed.alignment > heap.alignment {
+            return None;
+        }
+        let offset = take_gap(&mut heap.gaps, needed)?;
+        self.additional.push(Place { member: member.id, heap: index, offset, desc: *desc });
+        COUNT[FILLED_GAP].fetch_add(1, Relaxed);
+        COUNT[FILLED_GAP_BYTES].fetch_add(needed.size, Relaxed);
+        Some((heap.heap.clone(), offset))
+    }
+}
+
+struct Packing {
+    size: u64,
+    alignment: u64,
+    /// Start, end, and index of each allocation, in start order.
+    ranges: Vec<(u64, u64, usize)>,
+}
+
+impl Packing {
+    fn gaps(&self) -> Vec<Range<u64>> {
+        let mut gaps = Vec::new();
+        let mut end = 0;
+        for &(from, to, _) in &self.ranges {
+            if end < from {
+                gaps.push(end..from);
+            }
+            end = end.max(to);
+        }
+        if end < self.size {
+            gaps.push(end..self.size);
+        }
+        gaps
+    }
+}
+
+/// First fit in an already chosen order. If a conflicting range intersects
+/// the candidate, its aligned end is the first place that clears it.
+fn pack_order(allocations: &[Allocation], shares: &[Vec<bool>], order: &[usize]) -> Packing {
+    let mut alignment = PAGE as u64;
+    let mut top = 0;
+    let mut ranges: Vec<(u64, u64, usize)> = Vec::with_capacity(order.len());
+    for &i in order {
+        let allocation = allocations[i];
+        let mut at = 0;
+        for &(from, to, j) in &ranges {
+            if at + allocation.size <= from {
+                break;
+            }
+            if at < to && !shares[i][j] {
+                at = to.next_multiple_of(allocation.alignment);
+            }
+        }
+        let end = at + allocation.size;
+        let pos = ranges.partition_point(|&(from, _, _)| from < at);
+        ranges.insert(pos, (at, end, i));
+        top = top.max(end);
+        alignment = alignment.max(allocation.alignment);
+    }
+    Packing { size: top.next_multiple_of(alignment), alignment, ranges }
+}
+
+/// Keep largest-first as a candidate, then try putting high-alignment and
+/// high-conflict allocations first. Compare the actual rounded heap sizes.
+fn pack(allocations: &[Allocation], shares: &[Vec<bool>], mut order: Vec<usize>) -> (Packing, u64) {
+    order.sort_unstable_by_key(|&i| (Reverse(allocations[i].size), i));
+    let mut best = pack_order(allocations, shares, &order);
+    let baseline = best.size;
+
+    order.sort_unstable_by_key(|&i| (Reverse(allocations[i].alignment), Reverse(allocations[i].size), i));
+    let aligned = pack_order(allocations, shares, &order);
+    if aligned.size < best.size {
+        best = aligned;
+    }
+
+    let mut conflicts = vec![(0, 0); allocations.len()];
+    for &i in &order {
+        let conflicts_with = order.iter().filter(|&&j| i != j && !shares[i][j]);
+        conflicts[i] = conflicts_with.fold((0, 0), |(bytes, count), &j| (bytes + allocations[j].size, count + 1));
+    }
+    order.sort_unstable_by_key(|&i| (Reverse(conflicts[i]), Reverse(allocations[i].size), i));
+    let constrained = pack_order(allocations, shares, &order);
+    if constrained.size < best.size {
+        best = constrained;
+    }
+    (best, baseline)
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
-    let host = crate::host::host().ok_or(Why::NoHeap)?;
+fn lay_out(
+    host: &crate::host::Host,
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+) -> Result<Layout, Why> {
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
         pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
     };
-    struct One {
-        address: usize,
-        desc: D3D12_RESOURCE_DESC,
-        size: u64,
-        alignment: u64,
-        heap: usize,
-    }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
     let one_heap = unsafe {
@@ -313,38 +487,35 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
-    let mut ones: Vec<One> = Vec::new();
+    let mut included = Vec::new();
+    let mut allocations = Vec::new();
+    let mut groups = vec![Vec::new(); if one_heap { 1 } else { 3 }];
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
-        }
-        if !any {
+        let mut pages = under(address, m.end).peekable();
+        if pages.peek().is_none() {
             continue;
         }
-        let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
-        } else {
-            // SAFETY: a plain query on a live device.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
-            if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
-                continue;
-            }
-            // What it takes made castable, where the host says: no less
-            // than that.
-            let castable = castable_info(host, &m.desc, &m.casts);
-            (
-                info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
-                info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
-            )
+        let Some(mut needed) = allocation(host, &m.desc) else {
+            continue;
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        if let Some((size, alignment)) = castable_info(host, &m.desc, &m.casts) {
+            needed.size = needed.size.max(size);
+            needed.alignment = needed.alignment.max(alignment);
+        }
+        let i = included.len();
+        for page in pages {
+            by_page.entry(page).or_default().push(i);
+        }
+        included.push((address, m));
+        allocations.push(needed);
+        groups[if one_heap { 0 } else { kind(&m.desc) }].push(i);
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    if included.is_empty() {
+        return Err(Why::Empty);
+    }
+    let mut shares: Vec<Vec<bool>> = vec![vec![false; included.len()]; included.len()];
     for there in by_page.values() {
         for &i in there {
             for &j in there {
@@ -352,45 +523,29 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-    let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut heaps = Vec::with_capacity(groups.len());
+    let mut places = HashMap::with_capacity(included.len());
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+    let mut saved = 0u64;
+    for (n, order) in groups.into_iter().enumerate() {
+        if order.is_empty() {
+            heaps.push(None);
+            continue;
+        }
+        let (packing, baseline) = pack(&allocations, &shares, order);
+        for &(offset, _, i) in &packing.ranges {
+            let (address, m) = included[i];
+            places.insert(address, Place { member: m.id, heap: n, offset, desc: m.desc });
+        }
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: packing.size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: alignment,
+            Alignment: packing.alignment,
             Flags: flags[n],
         };
         let mut heap: Option<ID3D12Heap> = None;
@@ -400,37 +555,43 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             tracing::warn!(
                 error = ?made.err(),
                 bytes = desc.SizeInBytes,
-                "alias pool: no heap for its host copies: each gets memory of its own"
+                "alias pool: no heap for this group of host copies: each gets memory of its own"
             );
-            return Err(Why::NoHeap);
+            COUNT[NO_HEAP].fetch_add(1, Relaxed);
+            heaps.push(None);
+            continue;
         };
+        let priority = if packing.ranges.iter().any(|&(_, _, i)| kind(&included[i].1.desc) == 0) {
+            D3D12_RESIDENCY_PRIORITY_MAXIMUM
+        } else {
+            D3D12_RESIDENCY_PRIORITY_HIGH
+        };
+        host.residency_priority(&heap, priority);
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
-        heaps.push(heap);
+        saved += baseline - packing.size;
+        heaps.push(Some(PoolHeap { heap, alignment: packing.alignment, gaps: packing.gaps() }));
     }
-    let own: u64 = ones.iter().map(|o| o.size).sum();
+    let own: u64 = allocations.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
-    LAST[0].store(ones.len() as u64, Relaxed);
+    LAST[0].store(included.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
     tracing::debug!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+         own each, {} MB in {} heap(s), {} KiB saved over largest-first packing, members overlapping only where the title \
+         has them share a page",
         range.0,
         range.1 - range.0,
-        ones.len(),
+        included.len(),
         members.range(range.0..range.1).count(),
         own >> 20,
         held >> 20,
-        heaps.len(),
+        heaps.iter().flatten().count(),
+        saved >> 10,
     );
-    let places = ones
-        .iter()
-        .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
-        .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, one_heap, heaps, places, additional: Vec::new() })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -472,8 +633,8 @@ pub(crate) fn report() {
         "memory of the alias pool, shared on the host (on: {}): {members} title objects in it now; layouts made {}, the last \
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
-         description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
+         description than laid out, {} whose placement the host refused; layouts put off because the \
+         pages' table was busy {}, heaps refused {}; {} requests assigned unused heap space ({} KiB)",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -486,5 +647,75 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        c[FILLED_GAP],
+        c[FILLED_GAP_BYTES] >> 10,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(count: usize, pairs: &[(usize, usize)]) -> Vec<Vec<bool>> {
+        let mut shares = vec![vec![false; count]; count];
+        for &(a, b) in pairs {
+            shares[a][b] = true;
+            shares[b][a] = true;
+        }
+        shares
+    }
+
+    #[test]
+    fn conflict_order_improves_largest_first() {
+        let mb = 1 << 20;
+        let allocations = [8, 7, 6, 5].map(|size| Allocation { size: size * mb, alignment: PAGE as u64 });
+        let shares = shared(4, &[(0, 2), (0, 3)]);
+        let (best, baseline) = pack(&allocations, &shares, (0..4).collect());
+        assert_eq!(baseline, 20 * mb);
+        assert_eq!(best.size, 18 * mb);
+    }
+
+    #[test]
+    fn all_four_member_sharing_patterns_preserve_alignment_and_overlap_rules() {
+        let page = PAGE as u64;
+        let allocations = [
+            Allocation { size: 5 * page, alignment: page },
+            Allocation { size: 4 * page, alignment: 4 * page },
+            Allocation { size: 3 * page, alignment: page },
+            Allocation { size: 2 * page, alignment: 2 * page },
+        ];
+        let pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        for mask in 0..(1 << pairs.len()) {
+            let allowed: Vec<_> = pairs.iter().enumerate().filter_map(|(i, &pair)| (mask & (1 << i) != 0).then_some(pair)).collect();
+            let shares = shared(4, &allowed);
+            let (best, baseline) = pack(&allocations, &shares, (0..4).collect());
+            assert!(best.size <= baseline);
+            assert!(best.size.is_multiple_of(4 * page));
+            assert_eq!(best.ranges.len(), 4);
+            for (rank, &(from, to, i)) in best.ranges.iter().enumerate() {
+                assert!(from.is_multiple_of(allocations[i].alignment));
+                assert_eq!(to - from, allocations[i].size);
+                assert!(to <= best.size);
+                for &(later, _, j) in &best.ranges[rank + 1..] {
+                    assert!(to <= later || shares[i][j], "mask {mask}, members {i} and {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_placements_can_only_take_aligned_unused_bytes() {
+        let page = PAGE as u64;
+        let packing = Packing {
+            size: 16 * page,
+            alignment: 4 * page,
+            ranges: vec![(0, 3 * page, 0), (page, 4 * page, 1), (9 * page, 13 * page, 2)],
+        };
+        let mut gaps = packing.gaps();
+        assert_eq!(gaps, vec![4 * page..9 * page, 13 * page..16 * page]);
+        assert_eq!(take_gap(&mut gaps, Allocation { size: 2 * page, alignment: 2 * page }), Some(14 * page));
+        assert_eq!(take_gap(&mut gaps, Allocation { size: 4 * page, alignment: 4 * page }), Some(4 * page));
+        assert_eq!(take_gap(&mut gaps, Allocation { size: 2 * page, alignment: page }), None);
+        assert_eq!(take_gap(&mut gaps, Allocation { size: page, alignment: page }), Some(8 * page));
+    }
 }

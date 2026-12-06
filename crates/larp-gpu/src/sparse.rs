@@ -22,7 +22,7 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
+//! back at once: nothing on a queue maps it. A mapped chunk past the [idle delay](idle_delay) is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
@@ -76,8 +76,25 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+const SMALL_BUDGET: u64 = 13 << 29; // 6.5 GiB
 const IDLE_US: u64 = 2_000_000;
+const SMALL_IDLE_US: u64 = 500_000;
+const PRESSURE_IDLE_US: u64 = 250_000;
+const NEAR_TARGET: u64 = 128 << 20;
+
+pub(crate) fn small_budget(figures: crate::cardmem::Figures) -> bool {
+    figures.budget > 0 && figures.budget <= SMALL_BUDGET
+}
+
+/// Keep idle mappings for reuse when there is headroom. Under pressure the
+/// oldest idle chunks become eligible sooner, including ones already queued.
+fn idle_delay(figures: Option<crate::cardmem::Figures>) -> u64 {
+    match figures.filter(|f| f.budget > 0) {
+        Some(f) if f.used.saturating_add(NEAR_TARGET) >= f.target() => PRESSURE_IDLE_US,
+        Some(f) if small_budget(f) => SMALL_IDLE_US,
+        _ => IDLE_US,
+    }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -449,12 +466,13 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
-/// back once this submission has finished (and an ended buffer with it).
+/// the current [delay](idle_delay), and every mapped chunk of a buffer that ended, mapped to
+/// NULL, its piece going back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
+    let delay = idle_delay(crate::cardmem::figures());
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
@@ -483,7 +501,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if now.saturating_sub(at) < delay {
                 break;
             }
             idle.pop_front();
@@ -534,19 +552,32 @@ pub(crate) fn send(host: &crate::host::Host) {
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
+    ops.sort_unstable_by_key(|o| (key(o), o.tile));
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
+        let mapped = group[0].heap.is_some();
+        let mut coords = Vec::new();
+        let mut offsets = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
+        let mut end = None;
+        // Adjacent virtual and physical ranges can be sent as one region.
+        // For NULL mappings only the virtual addresses need to be adjacent.
+        for op in group {
+            let offset = op.heap.as_ref().map_or(0, |h| h.1);
+            if end == Some((op.tile, offset)) && let Some(last) = counts.last_mut() {
+                *last += op.tiles;
+            } else {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: op.tile, Y: 0, Z: 0, Subresource: 0 });
+                offsets.push(offset);
+                counts.push(op.tiles);
+            }
+            end = Some((op.tile + op.tiles, if mapped { offset + op.tiles } else { 0 }));
+        }
+        let sizes: Vec<_> = counts
             .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
+            .map(|&tiles| D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() })
             .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
+        let flags = vec![if mapped { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL }; counts.len()];
+        let n = counts.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
@@ -601,5 +632,43 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cardmem::Figures;
+
+    #[test]
+    fn idle_delay_with_headroom_uses_the_effective_budget() {
+        let system = 10 << 30;
+        let mut figures = Figures { budget: SMALL_BUDGET, system, used: 1 << 30 };
+
+        assert!(small_budget(figures));
+        assert_eq!(idle_delay(Some(figures)), 500_000);
+        figures.budget += 1;
+        assert!(!small_budget(figures));
+        assert_eq!(idle_delay(Some(figures)), 2_000_000);
+    }
+
+    #[test]
+    fn idle_delay_shortens_at_and_above_the_pressure_threshold() {
+        for budget in [5 << 30, 10 << 30] {
+            let mut figures = Figures { budget, system: budget, used: 0 };
+            let threshold = figures.target() - NEAR_TARGET;
+            figures.used = threshold - 1;
+            assert_eq!(idle_delay(Some(figures)), if small_budget(figures) { 500_000 } else { 2_000_000 });
+            figures.used = threshold;
+            assert_eq!(idle_delay(Some(figures)), 250_000);
+            figures.used = budget + 1;
+            assert_eq!(idle_delay(Some(figures)), 250_000);
+        }
+    }
+
+    #[test]
+    fn no_budget_keeps_the_default_delay() {
+        assert_eq!(idle_delay(None), 2_000_000);
+        assert_eq!(idle_delay(Some(Figures { budget: 0, system: 0, used: 0 })), 2_000_000);
     }
 }
