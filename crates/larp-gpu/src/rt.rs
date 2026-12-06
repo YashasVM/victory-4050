@@ -44,10 +44,13 @@
 //! **Prebuilt structures** (a rehydrate's: the console builder's output inside a drawable's
 //! streamed resource) are the one kind named by a title address, an address of streamed
 //! memory. Each lies in a range on 256 bytes of a buffer of the layer's that several share
-//! ([`Slab`], [`Lease`]); a rehydrate at a mapped address builds into the same range when it
-//! is large enough, else into a new one. One ends when the streamed memory its address lies
-//! in is taken back ([`released`]), as on the console, where it is bytes of that memory; its
+//! ([`Slab`], [`Lease`]); a rehydrate at a mapped address can reuse a large enough regular
+//! lease. One ends when the streamed memory its address lies in is taken back
+//! ([`released`]), as on the console, where it is bytes of that memory; its
 //! range is free again once no top level built while it was alive can name it ([`Lease`]).
+//! On low budgets, static bottom levels are built with compaction enabled. A later top-level
+//! build's list copies completed builds into smaller leases, and only subsequent builds see
+//! the new addresses once the copies finish. Existing top levels keep their original leases.
 //! No buffer of the layer's that holds structures has a card range that meets streamed
 //! memory's address range ([`structure_buffer`]), so a name is one kind or the other.
 //!
@@ -129,10 +132,19 @@ const POOL_MB: u64 = 512;
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
 const LOW_VRAM_POOL_CHUNK: u64 = 256 << 10;
-const LOW_VRAM_BUDGET: u64 = 6656 << 20;
 
-fn low_vram() -> bool {
-    crate::cardmem::figures().is_some_and(|f| f.budget <= LOW_VRAM_BUDGET)
+fn positions_chunk(low_vram: bool) -> u64 {
+    if low_vram { LOW_VRAM_POOL_CHUNK } else { POOL_CHUNK }
+}
+
+#[test]
+fn positions_pool_maps_four_tiles_on_low_budgets() {
+    for (budget, tiles) in [(5152 << 20, 4), (13 << 29, 4), ((13 << 29) + 1, 16), (11264 << 20, 16)] {
+        let chunk = positions_chunk(crate::cardmem::low(budget));
+        assert_eq!(chunk, tiles * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64);
+        let default_pool = POOL_MB << 20;
+        assert_eq!(default_pool.next_multiple_of(chunk), default_pool);
+    }
 }
 
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
@@ -247,7 +259,7 @@ fn make_ready() -> Option<Ready> {
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
     let size = pool_bytes();
-    let low_vram = low_vram();
+    let low_vram = crate::cardmem::policy_budget().is_some_and(crate::cardmem::low);
     let Some(copies) = make_copies(&host.device, size, low_vram) else {
         tracing::warn!(
             mb = size >> 20,
@@ -286,8 +298,7 @@ fn make_copies(device: &ID3D12Device, size: u64, low_vram: bool) -> Option<Copie
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
-    let chunk = if low_vram { LOW_VRAM_POOL_CHUNK } else { POOL_CHUNK };
-    let sparse = Sparse::new(size, chunk, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let sparse = Sparse::new(size, positions_chunk(low_vram), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
         Some(s) => {
             crate::host::note_buffer(WHAT, s.resource(), size);
@@ -710,7 +721,10 @@ const C_REFUSED: usize = 53;
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
-static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
+const C_AUTO_COMPACTED: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
+const C_AUTO_COMPACTED_FROM: usize = C_AUTO_COMPACTED + 1;
+const C_AUTO_COMPACTED_TO: usize = C_AUTO_COMPACTED + 2;
+static C: [AtomicU64; C_AUTO_COMPACTED_TO + 1] = [const { AtomicU64::new(0) }; C_AUTO_COMPACTED_TO + 1];
 
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
@@ -895,6 +909,8 @@ impl Structure {
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
+    /// Submission of the list that wrote the sizes, for automatic compaction.
+    submitted: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
@@ -957,9 +973,16 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 /// Maps `s` at `at`.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     let new = bottom(&s);
+    let wants_compaction =
+        s.compacted.is_some() && s.lease.as_ref().is_some_and(|l| l.kind == SlabKind::CompactionSource);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
+    if wants_compaction {
+        compactions().wanted.insert(at);
+    } else if old.as_ref().and_then(|s| s.lease.as_ref()).is_some_and(|l| l.kind == SlabKind::CompactionSource) {
+        compactions().wanted.remove(&at);
+    }
     if new != old.as_ref().and_then(bottom) {
         discard_live();
     }
@@ -968,6 +991,9 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
+    if old.as_ref().and_then(|s| s.lease.as_ref()).is_some_and(|l| l.kind == SlabKind::CompactionSource) {
+        compactions().wanted.remove(&at);
+    }
     if old.as_ref().is_some_and(|s| !s.top) {
         discard_live();
     }
@@ -1213,9 +1239,18 @@ const SLAB: u64 = 4 << 20;
 /// a large buffer a buffer of its own).
 const SLAB_OWN: u64 = SLAB / 2;
 
+/// Pack compacted results together so their leases cannot pin tiles in the build slabs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlabKind {
+    Regular,
+    CompactionSource,
+    Compacted,
+}
+
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
+    kind: SlabKind,
     resource: ID3D12Resource,
     sparse: Option<Arc<Sparse>>,
     gpu: u64,
@@ -1239,7 +1274,7 @@ impl Slab {
             None => None,
         };
         self.used += len;
-        Some(Lease { slab: id, at, len, resource: self.resource.clone(), gpu: self.gpu + at, span })
+        Some(Lease { slab: id, at, len, resource: self.resource.clone(), gpu: self.gpu + at, span, kind: self.kind })
     }
 }
 
@@ -1283,6 +1318,7 @@ struct Lease {
     gpu: u64,
     /// The mapping lives as long as any list, structure or top level holds this lease.
     span: Option<Span>,
+    kind: SlabKind,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1291,11 +1327,11 @@ unsafe impl Send for Lease {}
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
-    fn take(size: u64) -> Option<Lease> {
+    fn take(size: u64, kind: SlabKind) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
         let found = (len <= SLAB_OWN)
-            .then(|| s.by_id.iter_mut().find_map(|(&id, b)| b.take(id, len)))
+            .then(|| s.by_id.iter_mut().filter(|(_, b)| b.kind == kind).find_map(|(&id, b)| b.take(id, len)))
             .flatten();
         let lease = match found {
             Some(lease) => lease,
@@ -1307,7 +1343,7 @@ impl Lease {
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
                 let id = s.next;
-                let mut slab = Slab { resource, sparse, gpu, len: whole, free: Runs::new(whole), used: 0 };
+                let mut slab = Slab { kind, resource, sparse, gpu, len: whole, free: Runs::new(whole), used: 0 };
                 let lease = slab.take(id, len)?;
                 s.next += 1;
                 s.by_id.insert(id, slab);
@@ -1350,6 +1386,176 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
     let own = s.by_id.values().filter(|b| b.len != SLAB).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
+}
+
+// Taken after MAP. Only one batch may hold both versions of its structures while the
+// copy list is in flight. Older TLASes can keep the sources alive beyond that submission.
+struct Compactions {
+    wanted: BTreeSet<u64>,
+    copying: Option<Arc<CompactBatch>>,
+}
+
+static COMPACTIONS: Mutex<Compactions> = Mutex::new(Compactions { wanted: BTreeSet::new(), copying: None });
+
+fn compactions() -> std::sync::MutexGuard<'static, Compactions> {
+    COMPACTIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct CompactCopy {
+    name: u64,
+    source: Arc<Lease>,
+    destination: Arc<Lease>,
+    /// The DXR size, before padding the slab lease to its address alignment.
+    size: u64,
+}
+
+impl CompactCopy {
+    fn still_mapped(&self, structure: &Structure) -> bool {
+        structure.lease.as_ref().is_some_and(|lease| Arc::ptr_eq(lease, &self.source))
+    }
+}
+
+struct CompactBatch {
+    copies: Vec<CompactCopy>,
+    submitted: AtomicU64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CompactStatus {
+    Pending,
+    Discarded,
+    Finished,
+}
+
+impl CompactBatch {
+    fn status(self: &Arc<Self>, finished: u64) -> CompactStatus {
+        let list_holds_it = Arc::strong_count(self) > 1;
+        match self.submitted.load(Ordering::Acquire) {
+            0 if !list_holds_it => CompactStatus::Discarded,
+            0 => CompactStatus::Pending,
+            sent if sent <= finished => CompactStatus::Finished,
+            _ => CompactStatus::Pending,
+        }
+    }
+}
+
+#[test]
+fn compact_batch_distinguishes_discarded_lists_from_completed_copies() {
+    let batch = Arc::new(CompactBatch { copies: Vec::new(), submitted: AtomicU64::new(0) });
+    let held_by_list = batch.clone();
+    assert_eq!(batch.status(20), CompactStatus::Pending);
+    drop(held_by_list);
+    assert_eq!(batch.status(20), CompactStatus::Discarded);
+    batch.submitted.store(21, Ordering::Release);
+    assert_eq!(batch.status(20), CompactStatus::Pending);
+    assert_eq!(batch.status(21), CompactStatus::Finished);
+}
+
+/// The aligned size of a compact copy that fits in a strictly smaller lease.
+fn compact_lease_size(reported: u64, source: u64) -> Option<u64> {
+    if reported == 0 || reported >= source {
+        return None;
+    }
+    let len = reported.next_multiple_of(256);
+    (len < source).then_some(len)
+}
+
+#[test]
+fn compact_lease_size_uses_aligned_savings() {
+    assert_eq!(compact_lease_size(0, 1024), None);
+    assert_eq!(compact_lease_size(1025, 1024), None);
+    assert_eq!(compact_lease_size(769, 1024), None);
+    assert_eq!(compact_lease_size(513, 1024), Some(768));
+}
+
+/// Before taking a BLAS snapshot for a TLAS build, publish finished copies and record one
+/// more batch of ready sources on this list. The build and copy submissions are both checked
+/// against the host's completed submission number, including across queues.
+fn record_compactions(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
+    const BATCH_COUNT: usize = 256;
+    const BATCH_BYTES: u64 = 8 << 20;
+    let mut m = map();
+    let Some(m) = m.as_mut() else { return };
+    let mut state = compactions();
+    let finished = crate::host::finished();
+    if let Some(batch) = state.copying.take() {
+        let status = batch.status(finished);
+        if status == CompactStatus::Pending {
+            state.copying = Some(batch);
+            return;
+        }
+        let mut moved = false;
+        for copy in &batch.copies {
+            let Some(s) = m.get_mut(&copy.name).filter(|s| copy.still_mapped(s)) else { continue };
+            if status == CompactStatus::Discarded {
+                // The recording was reset without being submitted.
+                state.wanted.insert(copy.name);
+                continue;
+            }
+            let dest = &copy.destination;
+            s.resource = dest.resource.clone();
+            s.gpu = dest.gpu;
+            s.size = copy.size;
+            s.lease = Some(dest.clone());
+            s.compactable = false;
+            s.compacted = None;
+            C[C_AUTO_COMPACTED].fetch_add(1, Ordering::Relaxed);
+            C[C_AUTO_COMPACTED_FROM].fetch_add(copy.source.len, Ordering::Relaxed);
+            C[C_AUTO_COMPACTED_TO].fetch_add(dest.len, Ordering::Relaxed);
+            moved = true;
+        }
+        if moved {
+            discard_live();
+        }
+    }
+    let mut copies = Vec::new();
+    let mut attempted = Vec::new();
+    let mut bytes = 0;
+    for &name in &state.wanted {
+        let Some(source) = m.get(&name) else { continue };
+        let (Some(lease), Some(slot)) = (&source.lease, &source.compacted) else { continue };
+        let submitted = slot.0.submitted.load(Ordering::Acquire);
+        if submitted == 0 || submitted > finished {
+            continue;
+        }
+        let size = Structure::qword(slot);
+        let Some(len) = compact_lease_size(size, lease.len) else {
+            attempted.push(name);
+            continue;
+        };
+        if !copies.is_empty() && len > BATCH_BYTES.saturating_sub(bytes) {
+            continue;
+        }
+        attempted.push(name);
+        let Some(destination) = Lease::take(len, SlabKind::Compacted) else { break };
+        copies.push(CompactCopy { name, source: lease.clone(), destination: Arc::new(destination), size });
+        bytes += len;
+        if copies.len() == BATCH_COUNT || bytes >= BATCH_BYTES {
+            break;
+        }
+    }
+    for name in attempted {
+        state.wanted.remove(&name);
+    }
+    if copies.is_empty() {
+        return;
+    }
+    // SAFETY: each read is from a completed, immutable build. The two lease classes have
+    // disjoint AS ranges, and the list's deferred work holds both through any submission.
+    unsafe {
+        l4.ResourceBarrier(&[uav_barrier()]);
+        for copy in &copies {
+            l4.CopyRaytracingAccelerationStructure(
+                copy.destination.gpu,
+                copy.source.gpu,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+        }
+        l4.ResourceBarrier(&[uav_barrier()]);
+    }
+    let batch = Arc::new(CompactBatch { copies, submitted: AtomicU64::new(0) });
+    state.copying = Some(batch.clone());
+    l.defer_host(move || batch.submitted.store(crate::host::started(), Ordering::Release));
 }
 
 // ---- the title's structure memory ----
@@ -2164,6 +2370,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            if compact_rehydrate(ready.low_vram, job.top, job.count, job.flags) {
+                job.flags |= ALLOW_COMPACTION;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2210,9 +2419,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size))
+        (from.gpu, compact, compact.unwrap_or(from.size))
     });
-    let Some((compact, size)) = sized else {
+    let Some((sized_gpu, compact, size)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
@@ -2229,6 +2438,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
+        // An automatic compaction may have published a new address while checking the
+        // title's arena. A compacted source is cloned and its smaller size fits the span.
+        let compact = compact.filter(|_| from.gpu == sized_gpu);
+        let source_size = compact.unwrap_or(from.size);
+        if source_size > size {
+            C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+            gone(m, dest);
+            return;
+        }
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
@@ -2302,7 +2520,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             Structure {
                 resource,
                 gpu,
-                size,
+                size: source_size,
                 lease: None,
                 span,
                 top,
@@ -2940,6 +3158,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    if ready.low_vram && jobs.iter().any(|j| j.instances.is_some()) {
+        record_compactions(l, &l4);
+    }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -3125,20 +3346,30 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let info = job.info;
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
+            let kind = if rehydrate && compact_rehydrate(ready.low_vram, job.top, job.count, flags) {
+                SlabKind::CompactionSource
+            } else {
+                SlabKind::Regular
+            };
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
             // structure, [`Lease`]): into the mapped one's range where that is one and large
-            // enough (the console's rehydrate is in place too, at the same address), else into
-            // a new range, and the mapped one's goes back when the new one replaces it.
+            // enough and both leases are regular, else into a new range. A compactable
+            // source stays immutable while a recorded compact copy may still read it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| {
+                    kind == SlabKind::Regular
+                        && s.0 == job.top
+                        && s.2 >= info.ResultDataMaxSizeInBytes
+                        && s.5.as_ref().is_some_and(|l| l.kind == SlabKind::Regular)
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
                     }
-                    None => Lease::take(info.ResultDataMaxSizeInBytes)
+                    None => Lease::take(info.ResultDataMaxSizeInBytes, kind)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
@@ -3379,6 +3610,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         shown_built(l, dest, shown);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
+    if rehydrate && ready.low_vram
+        && let Some(post) = post
+    {
+        l.defer_host(move || post.submitted.store(crate::host::started(), Ordering::Release));
+    }
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -3388,6 +3624,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+fn compact_rehydrate(low_vram: bool, top: bool, count: u32, flags: u32) -> bool {
+    const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    low_vram && !top && count > 0 && flags & ALLOW_UPDATE == 0
+}
+
+#[test]
+fn automatic_compaction_is_limited_to_static_rehydrated_bottom_levels() {
+    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    assert!(compact_rehydrate(true, false, 1, 0));
+    assert!(compact_rehydrate(true, false, 1, ALLOW_COMPACTION));
+    assert!(!compact_rehydrate(true, false, 1, allow_update | ALLOW_COMPACTION));
+    assert!(!compact_rehydrate(true, true, 1, 0));
+    assert!(!compact_rehydrate(true, false, 0, 0));
+    assert!(!compact_rehydrate(false, false, 1, 0));
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -3399,7 +3651,7 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
     crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data }))
+    Some(Arc::new(PostBuild { resource, data, submitted: AtomicU64::new(0) }))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -4773,7 +5025,7 @@ pub(crate) fn report(frames: f64) {
              in {slabs} buffers of the layer's ({:.1} MB; of them {own} of one structure); per frame: buffers made \
              {:.2}, released {:.2}; structures ended with their memory {:.2} (of them in no such buffer {:.2}); \
              rehydrates at an address where a structure stands {:.2}; instances of top-level builds naming a \
-             structure ended with its memory {:.2} (must be 0)",
+             structure ended with its memory {:.2} (must be 0); automatic compactions {:.2}, {:.2} MiB into {:.2} MiB",
             mb(leased),
             mb(slab_bytes),
             per(C_SLABS_MADE),
@@ -4782,6 +5034,9 @@ pub(crate) fn report(frames: f64) {
             per(C_ENDED_UNLEASED),
             per(C_REHYDRATE_OVER),
             per(C_NAMED_ENDED),
+            per(C_AUTO_COMPACTED),
+            per(C_AUTO_COMPACTED_FROM) / (1 << 20) as f64,
+            per(C_AUTO_COMPACTED_TO) / (1 << 20) as f64,
         );
     }
     {
