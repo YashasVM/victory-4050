@@ -1056,9 +1056,7 @@ struct Built {
     prior: bool,
     layout: u64,
     records: Vec<Option<[u32; 8]>>,
-    /// The entries and the bytes' slots of the list before, while a build
-    /// reads them (kept for their room).
-    before: Vec<u32>,
+    /// The bytes' slots of the list before, while a build reads them.
     before_bytes: Vec<TableSlot>,
     /// During the bind that built the list from the list before: the
     /// entries the build found anew, a bit by the entry's slot of the table
@@ -1129,6 +1127,30 @@ fn table_invalidation_owes_only_the_affected_entries() {
     }
 }
 
+#[test]
+fn rebuilding_a_table_tracks_owed_work_as_entries_are_replaced() {
+    let mut built = Built::default();
+    built.words.resize(65, 0);
+    built.entries.extend([1 | OWED, 2, 64 | OWED]);
+    built.owe();
+    assert_eq!(built.owed, 2);
+
+    built.clear_owed();
+    let old_counts = Counts::default();
+    let new_counts = Counts { buffers: 1, ..old_counts };
+    let carried = 2 | (Lasts::Buffers as u32) << LASTS_SHIFT;
+    built.entries[0] = 1;
+    built.entries[1] = old_counts.invalidate(new_counts, carried);
+    for i in 0..built.entries.len() {
+        built.note_owed(built.entries[i]);
+    }
+
+    assert_eq!(built.owed, 2);
+    assert!(!built.owes(1));
+    assert!(built.owes(2));
+    assert!(built.owes(64));
+}
+
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
 /// by entry, and as bits) and those a bind selects beside them (by a root
 /// constant, or moved halves through), in order.
@@ -1186,7 +1208,6 @@ impl Built {
         reuse_built_vec(&mut self.words);
         reuse_built_vec(&mut self.bytes);
         reuse_built_vec(&mut self.records);
-        reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
     }
@@ -5267,32 +5288,29 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = self.prepare_for(list, false, true);
+        if ran {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set. Its List7 interface
+            // inherits DispatchMesh from List6.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5805,26 +5823,27 @@ impl State {
                 && built.list == list.id()
                 && built.live == self.live.serial()
                 && built.heap == heap_key
-                && built.counts.moved == now.moved;
+                && built.counts.moved == now.moved
+                // SAFETY: the transient description came from the title's fill.
+                && unsafe { tablefill::matches_transient(layout, built.count, &built.entries) };
             built.made = false;
-            std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
-            built.entries.clear();
             built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
-            if !from_before {
+            let count = if from_before {
+                built.count
+            } else {
+                built.entries.clear();
+                let count = tablefill::entries(described, &mut built.entries)?;
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
                 built.records.resize(built.entries.len(), None);
-            }
+                count
+            };
+            built.clear_owed();
+            let counts_changed = built.counts != now;
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
@@ -5841,7 +5860,7 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                let before = (from_before && record.is_some() && built.records[i] == record).then_some(e);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -5855,7 +5874,9 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, record, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = built.counts.invalidate(now, old);
+                        let entry = if counts_changed { built.counts.invalidate(now, old) } else { old };
+                        built.entries[i] = entry;
+                        built.note_owed(entry);
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -5886,9 +5907,10 @@ impl State {
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                let entry = walked(e, &entry);
+                built.entries[i] = entry;
+                built.note_owed(entry);
             }
-            built.owe();
             if changed {
                 built.padded = None;
                 // Empty tables bind a shared null span sized for the stage.
@@ -7469,15 +7491,23 @@ impl Built {
 
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
+        self.clear_owed();
+        for i in 0..self.entries.len() {
+            self.note_owed(self.entries[i]);
+        }
+    }
+
+    fn clear_owed(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
-        for &e in &self.entries {
-            if e & OWED != 0 {
-                let k = (e & crate::tablefill::INDEX) as usize;
-                self.owing[k / 64] |= 1 << (k % 64);
-                self.owed += 1;
-            }
+    }
+
+    fn note_owed(&mut self, entry: u32) {
+        if entry & OWED != 0 {
+            let k = (entry & crate::tablefill::INDEX) as usize;
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
         }
     }
 
