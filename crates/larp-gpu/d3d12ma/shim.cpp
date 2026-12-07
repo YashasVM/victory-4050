@@ -92,13 +92,14 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
     return false;
 }
 
-using Trim = UINT64 (*)(UINT64 growth);
+using Trim = UINT64 (*)(UINT64 growth, UINT32 pool);
 
 static HRESULT allocate_piece(Heaps* heaps, int target, int pool, const D3D12_RESOURCE_ALLOCATION_INFO* info,
                               UINT64 room, Trim trim, D3D12MA::Allocation** piece, UINT32* how) {
     const bool own = info->SizeInBytes > heaps->blocks[pool];
     const UINT64 growth = own ? info->SizeInBytes : heaps->blocks[pool];
     D3D12MA::ALLOCATION_DESC alloc = {};
+    alloc.pPrivateData = reinterpret_cast<void*>(static_cast<UINT_PTR>(pool + 1));
     if (own) {
         alloc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         alloc.ExtraHeapFlags = holds(target);
@@ -112,7 +113,7 @@ static HRESULT allocate_piece(Heaps* heaps, int target, int pool, const D3D12_RE
             if (hr != E_OUTOFMEMORY) return hr;
         }
     }
-    if (growth > room && growth > trim(growth)) {
+    if (growth > room && growth > trim(growth, pool)) {
         // Cache eviction may have freed a suitable piece without releasing a whole heap.
         if (!own) {
             const HRESULT hr = heaps->allocator->AllocateMemory(&alloc, info, piece);
@@ -172,6 +173,21 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     }
     *bytes = whole.SizeInBytes;
     return place(heaps, device, &desc, &whole, false, state, room, trim, texture, how);
+}
+
+// The resource holds its allocation throughout the query. The heap address
+// is only an identity, and the count includes allocations outside the mip cache.
+extern "C" bool larp_d3d12ma_texture_heap(ID3D12Resource* texture, UINT_PTR* heap, UINT32* pool, SIZE_T* count) {
+    IUnknown* stored = nullptr;
+    UINT size = sizeof(stored);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &stored)) || size != sizeof(stored) || !stored)
+        return false;
+    auto* piece = static_cast<D3D12MA::Allocation*>(stored);
+    *heap = reinterpret_cast<UINT_PTR>(piece->GetHeap());
+    *pool = static_cast<UINT32>(reinterpret_cast<UINT_PTR>(piece->GetPrivateData())) - 1;
+    *count = piece->GetHeapAllocationCount();
+    piece->Release();
+    return *heap != 0;
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the

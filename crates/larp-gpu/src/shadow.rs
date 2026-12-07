@@ -1591,6 +1591,39 @@ pub(crate) fn window_use() -> [u64; 7] {
     out
 }
 
+/// A headroom sweep needs a quiet moment only when it can reclaim something.
+pub(crate) fn has_idle(figures: Option<crate::cardmem::Figures>) -> bool {
+    let now = crate::frame::current();
+    let (_, cap) = card_limits_now();
+    let quota_pressure = card_quota_pressure(CARD_TOTAL.load(Ordering::Relaxed), cap, CARD_QUOTA_MISS.load(Ordering::Relaxed), now);
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    if buffers().values().filter_map(|entry| entry.shadow.as_ref()).any(|s| mirror_idle(s, now, quota_pressure, fetched)) {
+        return true;
+    }
+    if live_carded().iter().any(|s| {
+        let Some(card) = s.card.as_ref().filter(|_| !s.writes_pending()) else { return false };
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner());
+        before.hashes.is_some() && hashes_idle(before.written, now, false)
+    }) {
+        return true;
+    }
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() {
+        return false;
+    }
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let trim_mapped = crate::heaps::low_card_budget(figures);
+    map.values().any(|s| loose_idle(s, idle_ms, trim_mapped))
+}
+
+fn loose_idle(shadow: &Arc<Shadow>, idle_ms: u64, trim_mapped: bool) -> bool {
+    let (ms, frames) = if trim_mapped && shadow.mapped { (2000, 30) } else { (idle_ms, 4) };
+    !shadow.owned
+        && Arc::strong_count(shadow) == 1
+        && crate::host::long_ago(shadow.used.load(Ordering::Relaxed), ms, frames)
+        && crate::host::references(&shadow.buffer) == 1
+}
+
 /// Lets go of cold card mirrors and copies of windows that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -1605,8 +1638,7 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-pub(crate) fn let_go_idle() {
-    let figures = crate::cardmem::figures();
+pub(crate) fn let_go_idle(figures: Option<crate::cardmem::Figures>) {
     let pressure = crate::heaps::card_pressure(figures);
     crate::heaps::trim_card_spare(figures);
     let_go_card_hashes(pressure);
@@ -1628,15 +1660,7 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
-            .filter(|(_, s)| {
-                let (ms, frames) = if trim_mapped && s.mapped { (2000, 30) } else { (idle_ms, 4) };
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, frames)
-                    && crate::host::references(&s.buffer) == 1
-            })
+            .filter(|(_, s)| loose_idle(s, idle_ms, trim_mapped))
             .map(|(key, _)| *key)
             .collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
@@ -1666,6 +1690,14 @@ fn mirror_unreferenced(shadow: &Arc<Shadow>) -> bool {
     pending.is_empty() && shadow.flights.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty()
 }
 
+fn mirror_idle(shadow: &Arc<Shadow>, now: u64, pressure: bool, fetched: u64) -> bool {
+    shadow.card.as_ref().is_some_and(|card| {
+        card_side_idle(shadow.seen.load(Ordering::Relaxed), now, pressure)
+            && mirror_unreferenced(shadow)
+            && card.uploads_idle(fetched)
+    })
+}
+
 /// Keep the registration, and let a later lookup make a mirror from title
 /// memory. Declared GPU writes have been merged there by the time it can go.
 fn let_go_card_sides(now: u64, pressure: bool) {
@@ -1690,11 +1722,7 @@ fn let_go_card_sides(now: u64, pressure: bool) {
         for key in keys {
             let Some(entry) = map.get_mut(&key) else { continue };
             let Some(shadow) = &entry.shadow else { continue };
-            if let Some(card) = &shadow.card
-                && mirror_unreferenced(shadow)
-                && cold(shadow)
-                && card.uploads_idle(fetched)
-            {
+            if mirror_idle(shadow, now, pressure, fetched) {
                 gone.extend(entry.shadow.take());
             }
         }
@@ -1862,18 +1890,21 @@ mod vram_tests {
     }
 }
 
+fn live_carded() -> Vec<Arc<Shadow>> {
+    CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect()
+}
+
 /// The host calls this under the submission lock before preparing new
 /// GPU work. A hash buffer may be used by a send or compare, even if no
 /// title command list holds it directly.
 fn let_go_card_hashes(pressure: bool) {
     let now = crate::frame::current();
-    let carded: Vec<_> = CARDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect();
-    for shadow in carded {
+    for shadow in live_carded() {
         let Some(card) = &shadow.card else { continue };
         if shadow.writes_pending() {
             continue;

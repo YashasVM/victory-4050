@@ -18,7 +18,8 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -55,17 +56,16 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
-/// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
+/// Cached radial-wheel flag refreshed on the input poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+static MOTION: Mutex<CameraMotion> = Mutex::new(CameraMotion {
+    pending: VecDeque::new(),
+    blend: None,
+});
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// `LARP_MOUSE_CAMERA=direct`, with mouse and keyboard on.
@@ -119,10 +119,13 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
+/// Refreshes the cached radial-wheel state from the input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
     let open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+    let was_open = RADIAL_WHEEL_CACHED.swap(open, Ordering::Relaxed);
+    if open && !was_open {
+        clear_motion();
+    }
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
     open
 }
@@ -138,16 +141,24 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    let base = BASE.load(Ordering::Acquire);
+    if (dx != 0 || dy != 0)
+        && base != 0
+        && !RADIAL_WHEEL_CACHED.load(Ordering::Relaxed)
+        && gameplay_live(base)
+    {
+        let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_us();
+        motion.discard_stale(now);
+        motion.pending.push_back((now, dx, dy));
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    motion.pending.clear();
+    motion.blend = None;
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -161,22 +172,60 @@ pub fn camera_live() -> bool {
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
+#[derive(Default)]
+struct CameraMotion {
+    pending: VecDeque<(u64, i32, i32)>,
+    /// `(block, when, delta)` of the last hand-out, for the second camera.
+    blend: Option<(usize, u64, (i32, i32))>,
+}
+
+impl CameraMotion {
+    fn discard_stale(&mut self, now: u64) {
+        while self.pending.front().is_some_and(|&(at, _, _)| now - at >= LIVE_US) {
+            self.pending.pop_front();
+        }
+    }
+
+    fn take(&mut self, block: usize, now: u64, had_look: bool) -> (i32, i32) {
+        if let Some((previous, at, delta)) = self.blend
+            && block != previous && now - at < BLEND_US
+        {
+            return delta;
+        }
+        if !had_look {
+            self.pending.clear();
+        }
+        self.discard_stale(now);
+        let delta = self.pending.drain(..).fold((0i32, 0i32), |(dx, dy), (_, x, y)| {
+            (dx.wrapping_add(x), dy.wrapping_add(y))
+        });
+        self.blend = Some((block, now, delta));
+        delta
+    }
+}
+
+/// Keep individual packets recent across a camera hitch, and replay the same
+/// motion to the other camera during a blend.
 fn take_motion(block: usize) -> (i32, i32) {
+    let mut motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
-    }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
-    (dx, dy)
+    motion.take(block, now, last != 0)
+}
+
+#[test]
+fn camera_hitch_drops_stale_packets_and_keeps_fresh_aim_for_both_cameras() {
+    let mut motion = CameraMotion::default();
+    assert_eq!(motion.take(1, 1, false), (0, 0));
+    motion.pending.extend([
+        (2, 500, 500),
+        (50_000, 100, 100),
+        (50_001, 3, -2),
+        (149_999, -1, 4),
+    ]);
+    assert_eq!(motion.take(1, 150_000, true), (2, 2));
+    assert_eq!(motion.take(2, 150_500, true), (2, 2));
+    assert_eq!(motion.take(1, 151_000, true), (0, 0));
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -299,19 +348,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
+    if base == 0 || !gameplay_live(base) {
         return false;
     }
     // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-        {
-            return false;
-        }
         if let Some((entries, count)) = hud_table(base) {
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
@@ -322,6 +363,17 @@ pub fn is_radial_wheel_active() -> bool {
         }
     }
     false
+}
+
+fn gameplay_live(base: usize) -> bool {
+    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
+            && *((base + USER_PAUSE) as *const u8) == 0
+            && *((base + MENU_PAUSE) as *const u8) == 0
+            && *((base + SYS_PAUSE) as *const u8) == 0
+            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+    }
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is

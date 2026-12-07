@@ -20,25 +20,30 @@ Tested on Windows 11 with an NVIDIA GeForce RTX 4050 Laptop GPU (`6,141 MiB` phy
 
 ## What Changed for 6 GB GPUs (Zero-Compromise)
 
-All optimizations automatically activate on GPUs with `≤ 6.5 GiB` DXGI local VRAM budget while preserving stock defaults on 12 GB+ cards (verified by `vram_audit_tests` — 69 unit & regression tests passing):
+All optimizations automatically activate on GPUs with `≤ 6.5 GiB` DXGI local VRAM budget while preserving stock defaults on 12 GB+ cards (verified by **73 `larp-gpu` + 80 `larp-hle` unit & regression tests passing**):
 
+- **Low-Latency Keyboard & Mouse Aiming (`gameinput.rs`, `mouse.rs`, `taps.rs`, `mousehook.rs`):**
+  - Focused keyboard & mouse poll at **`2 ms`** (4× faster than stock `8 ms`; gamepads/rumble remain at `8 ms`), with layout-cached scancodes.
+  - Captures short aim/fire button taps (`LMB`/`RMB`) between polls so rapid clicks in action scenes are never dropped.
+  - Per-packet `100 ms` aging in `mousehook.rs` discards stale motion during a frame hitch while preserving fresh aiming adjustments.
 - **Texture & Heap Granularity (`texheap.rs`, `d3d12ma/shim.cpp`, `mips.rs`, `cardmem.rs`):**
   - Adaptive `16 MiB` main / `8 MiB` 4 KiB-small D3D12MA texture heaps (down from `64 MiB`).
-  - Proactive idle kept-mip eviction before heap growth.
+  - Proactive idle kept-mip eviction one heap block earlier on low-VRAM GPUs, preferring whole heaps of zero-user textures (`-300 MiB` peak VRAM verified on 11,000-draw scenes).
   - Fixed failed/incomplete mip residency reporting (`crates/larp-gpu/src/mips.rs` & `apps/larp/src/mips.rs`) so transient allocation failures never mark missing textures as resident and always retry cleanly.
   - Preserves the stock Series S `3,977 MiB` guest streaming pool so mission interiors and NPCs/cops never starve.
 - **Shadow Mirror & Buffer Management (`shadow.rs`, `heaps.rs`, `memory.rs`):**
   - Unified VRAM cap (`512 MiB` on 6 GB) shared across card-side shadow mirrors and hash buffers, with dynamic hot-set reclamation & promotion.
-  - `32 MiB` `Kind::Card` buffer heaps (down from `128 MiB`) with pressure-aware spare retention.
+  - `32 MiB` `Kind::Card` buffer heaps (down from `128 MiB`) with pressure-aware spare retention, plus a `32 MiB` low-VRAM idle GPU scratch cap (returning up to `96 MiB`).
 - **Geometry, Aliasing & Sparse Residency (`pieces.rs`, `poolheap.rs`, `sparse.rs`, `resource.rs`):**
   - Refcounted deduplication for exact and 256-byte aligned subranges of immutable `Kind::Placed` vertex/index buffers.
+  - Separated staging reservations from queued upload bytes in `pieces.rs` to eliminate 1-second upload backpressure freezes during geometry bursts.
   - 3-order alias-pool bin packing + late-placement reuse.
   - `1 MiB` sparse geometry chunks (down from `4 MiB`), coalesced tile updates, adaptive idle unmapping, and `ID3D12Device1::SetResidencyPriority` on hot render targets.
 - **Ray Tracing & Post-FX (`rt.rs`, `dlssfg.rs`, `mvfg.rs`, `copyback`):**
   - Automatic post-build compaction of static rehydrated BLAS on low-VRAM GPUs with retry on transient OOM, bounded scratch reuse, and `256 KiB` positions-pool chunks.
   - Written-range-only copyback staging and lazy FrameGen/Sharpen/HUD-less cleanup.
 - **Frame Pacing & Queue Throughput (`host.rs`, `queues.rs`):**
-  - Adaptive forced GPU sweep drain (`15 s` with headroom / `5 s` under pressure).
+  - Adaptive forced GPU sweep drain (`15 s` with headroom / `5 s` under pressure) that skips full-GPU drains when nothing is eligible to reclaim.
   - Skips cross-queue `Touch::of` resource map construction in `LARP_ONE_QUEUE=1` mode and splits disjoint heap/owned-buffer copies ahead of pending sparse tile-mapping waits in `small_and_heap_send`.
 
 ---
@@ -75,7 +80,7 @@ $env:LARP_UPSCALER_SCALE    = '0.5'
 $env:LARP_TEXTURE_DETAIL    = 'full'
 $env:LARP_FRAME_GENERATOR   = 'mvfg'
 $env:LARP_FRAME_GENERATION  = '2x'
-$env:LARP_REFLEX            = 'off'
+$env:LARP_REFLEX            = 'on'
 $env:LARP_PIPELINE_WAIT_MS  = '0'
 $env:LARP_PRELOAD_THREADS   = '4'
 $env:LARP_CONTROLS          = 'mnk'

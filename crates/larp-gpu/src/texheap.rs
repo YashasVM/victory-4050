@@ -58,12 +58,13 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         room: u64,
-        trim: extern "C" fn(u64) -> u64,
+        trim: extern "C" fn(u64, u32) -> u64,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_texture_heap(texture: *mut c_void, heap: *mut usize, pool: *mut u32, count: *mut usize) -> bool;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, main: *mut u64, small: *mut u64, pooled: *mut u64);
 }
@@ -130,9 +131,23 @@ fn growth_room() -> u64 {
 }
 
 // Called synchronously after an allocation attempt, outside D3D12MA locks.
-extern "C" fn trim(growth: u64) -> u64 {
-    crate::mips::trim_for_allocation(growth);
+extern "C" fn trim(growth: u64, pool: u32) -> u64 {
+    crate::mips::trim_for_allocation(growth, pool);
     growth_room()
+}
+
+pub(crate) struct TextureHeap {
+    pub(crate) address: usize,
+    pub(crate) pool: u32,
+    pub(crate) allocations: usize,
+}
+
+/// The heap of a live placed texture and how many allocations share it.
+pub(crate) fn texture_heap(texture: &ID3D12Resource) -> Option<TextureHeap> {
+    let mut heap = TextureHeap { address: 0, pool: 0, allocations: 0 };
+    // SAFETY: the resource is live and the out pointers are ours.
+    unsafe { larp_d3d12ma_texture_heap(texture.as_raw(), &mut heap.address, &mut heap.pool, &mut heap.allocations) }
+        .then_some(heap)
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -253,15 +268,17 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 adapter with enhanced barriers"]
     fn pressure_tries_the_cache_before_creating_a_heap() {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON,
         };
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
         static TRIMMED: AtomicU64 = AtomicU64::new(0);
-        extern "C" fn trim(growth: u64) -> u64 {
+        static POOL: AtomicU32 = AtomicU32::new(u32::MAX);
+        extern "C" fn trim(growth: u64, pool: u32) -> u64 {
             TRIMMED.fetch_add(growth, Relaxed);
+            POOL.store(pool, Relaxed);
             0
         }
 
@@ -308,11 +325,17 @@ mod tests {
                 (ID3D12Resource::from_raw(raw), how)
             }
         };
-        let (_first, how) = allocate();
+        let (first, how) = allocate();
         assert_eq!(how, 1);
         assert_eq!(TRIMMED.load(Relaxed), a.main_block);
-        let (_second, how) = allocate();
+        assert_eq!(POOL.load(Relaxed), 1);
+        let (second, how) = allocate();
         assert_eq!(how, 0);
         assert_eq!(TRIMMED.load(Relaxed), a.main_block);
+        let first = texture_heap(&first).expect("first texture's heap");
+        let second = texture_heap(&second).expect("second texture's heap");
+        assert_eq!(first.address, second.address);
+        assert_eq!(first.pool, 1);
+        assert_eq!(first.allocations, 2);
     }
 }

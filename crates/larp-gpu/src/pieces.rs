@@ -51,10 +51,10 @@
 //!   are read into upload memory on the making thread;
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
 //!   to the copy queue ahead of the next host submission, which runs behind
-//!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
-//!   ([`MOST`]): a making past the bound waits for a submission to take
-//!   them, at most a second. The table's lock protects the table: upload
-//!   memory is made with no lock held and installed under the lock
+//!   them (`Host::pieces_send`, [`take`]). Past [`MOST`], makers wait for
+//!   active staging to finish or for a submission to take queued copies.
+//!   Queued copies alone cannot block a maker the next submission may need.
+//!   Upload memory is made with no lock held and installed under the lock
 //!   afterwards ([`upload`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
@@ -135,7 +135,7 @@ const SMALL_CHUNK: u64 = 1 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
-/// The most upload bytes that wait for a submission before a making waits.
+/// The upload backlog at which concurrent staging is throttled.
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
@@ -302,6 +302,33 @@ struct Upload {
     used: u64,
 }
 
+#[derive(Default)]
+struct UploadBytes {
+    staging: u64,
+    queued: u64,
+}
+
+impl UploadBytes {
+    fn try_reserve(&mut self, len: u64) -> bool {
+        if self.staging != 0 && self.staging + self.queued + len > MOST {
+            return false;
+        }
+        self.staging += len;
+        true
+    }
+
+    fn finish(&mut self, len: u64, queued: bool) {
+        self.staging -= len;
+        if queued {
+            self.queued += len;
+        }
+    }
+
+    fn drain(&mut self) -> u64 {
+        std::mem::take(&mut self.queued)
+    }
+}
+
 /// Objects removed from `State` during [`State::settle`] to be dropped
 /// after releasing `STATE` (and offloaded to `larp-reaper` on the submit path).
 #[allow(dead_code)]
@@ -326,9 +353,9 @@ struct State {
     /// A buffer object's allocation base.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Copies waiting for the next submission, and the upload accounting.
     copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
+    bytes: UploadBytes,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -343,8 +370,8 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
-static DRAINED: Condvar = Condvar::new();
+/// Signalled when staging finishes or a submission takes queued bytes.
+static UPLOAD_ROOM: Condvar = Condvar::new();
 
 thread_local! {
     // `create_buffer` calls `unmade` on the same thread if its immediate
@@ -892,7 +919,8 @@ fn go_up(object: usize, id: u64, system: usize, len: usize, initial: bool) {
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        state().as_mut().unwrap().bytes.finish(len as u64, false);
+        UPLOAD_ROOM.notify_all();
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -905,7 +933,9 @@ fn go_up(object: usize, id: u64, system: usize, len: usize, initial: bool) {
     let s = g.get_or_insert_with(State::default);
     let target = s.piece(object).filter(|p| p.id == id).map(|p| p.address + (system - p.system) as u64);
     let Some(address) = target else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        s.bytes.finish(len as u64, false);
+        drop(g);
+        UPLOAD_ROOM.notify_all();
         return;
     };
     let base = s.by_object[&object];
@@ -922,32 +952,29 @@ fn go_up(object: usize, id: u64, system: usize, len: usize, initial: bool) {
         at: allocation.offset + (address - base),
         len: len as u64,
     });
+    s.bytes.finish(len as u64, true);
     HAS_COPIES.store(true, Ordering::Release);
+    // Moving bytes to the queue opens room only when no staging remains.
+    let idle = s.bytes.staging == 0;
+    drop(g);
+    if idle {
+        UPLOAD_ROOM.notify_all();
+    }
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
+/// Never wait on queued bytes alone: the title can need this upload before
+/// submitting the lists that take them.
 fn wait_for_room(len: u64) {
     let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
-        add(WAITS, 1);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                add(WAIT_TIMEOUTS, 1);
-                break;
-            }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
-        }
+    if g.get_or_insert_with(State::default).bytes.try_reserve(len) {
+        return;
     }
-    g.get_or_insert_with(State::default).bytes += len;
-}
-
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+    add(WAITS, 1);
+    loop {
+        g = UPLOAD_ROOM.wait(g).unwrap_or_else(|e| e.into_inner());
+        if g.as_mut().unwrap().bytes.try_reserve(len) {
+            return;
+        }
     }
 }
 
@@ -964,14 +991,13 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle(crate::host::submissions().1);
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    let had = s.bytes.drain();
     drop(g);
+    if had != 0 {
+        UPLOAD_ROOM.notify_all();
+    }
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
-    }
-    if had != 0 {
-        DRAINED.notify_all();
     }
     copies
 }
@@ -1281,7 +1307,6 @@ mod at {
     pub(super) const NO_UPLOAD: usize = 17;
     pub(super) const UNREADABLE: usize = 18;
     pub(super) const WAITS: usize = 19;
-    pub(super) const WAIT_TIMEOUTS: usize = 20;
     pub(super) const READS: usize = 21; // by reader, 6
     pub(super) const READS_WRITTEN: usize = 27; // by reader, 6
     pub(super) const READ_NO_PIECE: usize = 33;
@@ -1494,6 +1519,33 @@ mod tests {
     const LEN: usize = 4096;
     const SUBRANGE: usize = 768;
 
+    #[test]
+    fn draining_uploads_preserves_active_reservations() {
+        let mut bytes = UploadBytes::default();
+        assert!(bytes.try_reserve(MOST / 2));
+        bytes.finish(MOST / 2, true);
+        assert!(bytes.try_reserve(MOST / 2));
+        assert!(!bytes.try_reserve(1));
+        assert_eq!(bytes.drain(), MOST / 2);
+        assert_eq!(bytes.staging, MOST / 2);
+        assert!(bytes.try_reserve(MOST / 2));
+        bytes.finish(MOST / 2, false);
+        bytes.finish(MOST / 2, true);
+        assert_eq!(bytes.staging, 0);
+        assert_eq!(bytes.drain(), MOST / 2);
+    }
+
+    #[test]
+    fn queued_uploads_alone_do_not_block_a_producer() {
+        let mut bytes = UploadBytes::default();
+        assert!(bytes.try_reserve(MOST));
+        bytes.finish(MOST, true);
+        assert!(bytes.try_reserve(1));
+        assert!(!bytes.try_reserve(1));
+        bytes.finish(1, true);
+        assert_eq!(bytes.drain(), MOST + 1);
+    }
+
     fn placed(object: usize, system: usize, used: usize, address: u64) -> Piece {
         Piece { id: object as u64, address, system, used, object, bind: 2, kind: Kind::Placed }
     }
@@ -1637,7 +1689,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            s.bytes.queued,
         )
     });
     tracing::debug!(
@@ -1649,7 +1701,7 @@ pub(crate) fn report(frames: f64) {
          buffers made {:.3}, own buffers made {:.3}; now \
          {live} pieces in {allocations} allocations ({:.1} MiB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
-         not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
+         not all there {}, waits for upload memory {:.2}",
         per(MADE),
         per(MADE + 1),
         per(MADE + 2),
@@ -1677,7 +1729,6 @@ pub(crate) fn report(frames: f64) {
         c[NO_UPLOAD],
         c[UNREADABLE],
         per(WAITS),
-        per(WAIT_TIMEOUTS),
     );
     tracing::debug!(
         "  pieces: deduplicated {:.2} objects per frame ({:.3} MiB of allocations avoided per frame); \

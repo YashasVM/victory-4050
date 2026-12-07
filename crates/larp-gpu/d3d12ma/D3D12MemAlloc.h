@@ -566,6 +566,9 @@ public:
     */
     ID3D12Heap* GetHeap() const;
 
+    /// Number of live allocations sharing this allocation's heap (LARP).
+    size_t GetHeapAllocationCount() const;
+
     /// Changes custom pointer for an allocation to a new value.
     void SetPrivateData(void* pPrivateData) { m_pPrivateData = pPrivateData; }
 

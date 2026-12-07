@@ -98,6 +98,29 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
+const KBM_POLL: Duration = Duration::from_millis(2);
+
+fn poll_deadline(started: Instant, next_pad: Instant, focused: bool) -> Instant {
+    if focused {
+        (started + KBM_POLL).min(next_pad)
+    } else {
+        next_pad
+    }
+}
+
+#[test]
+fn focused_keyboard_polls_between_pad_deadlines() {
+    let start = Instant::now();
+    let next_pad = start + POLL;
+    assert_eq!(POLL, Duration::from_millis(8));
+    let mut keyboard = start;
+    for ms in [2, 4, 6, 8] {
+        keyboard = poll_deadline(keyboard, next_pad, true);
+        assert_eq!(keyboard, start + Duration::from_millis(ms));
+    }
+    assert_eq!(poll_deadline(start, next_pad, false), next_pad);
+    assert_eq!(poll_deadline(start + Duration::from_millis(7), next_pad, true), next_pad);
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -693,13 +716,22 @@ impl Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
-        hub.poll();
+        let mut pads = [None; PADS];
+        let mut next_pad = Instant::now() + POLL;
+        hub.poll(&mut pads, true);
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            let mut started = Instant::now();
             loop {
-                std::thread::sleep(POLL);
-                hub.poll();
+                let deadline = poll_deadline(started, next_pad, host::focused());
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                started = Instant::now();
+                let poll_pads = started >= next_pad;
+                if poll_pads {
+                    next_pad = started + POLL;
+                }
+                hub.poll(&mut pads, poll_pads);
             }
         });
         std::thread::spawn(move || {
@@ -727,34 +759,36 @@ impl Hub {
         lock(&self.state)
     }
 
-    /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self) {
+    /// Samples keys and publishes readings, reusing the last host pad sample between pad polls.
+    fn poll(&self, pads: &mut [Option<PadState>; PADS], poll_pads: bool) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let keys = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
-            let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
-            let held_by_trainer = menu_share::exchange(all_buttons);
-            if held_by_trainer != 0 {
-                for pad in pads.iter_mut().flatten() {
-                    pad.buttons &= !held_by_trainer;
+            if poll_pads {
+                *pads = std::array::from_fn(|slot| source.pad(slot));
+                // `LARP_TRAINER=1`: publish pad buttons to Z-ROX and hold menu buttons while open.
+                let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
+                let held_by_trainer = menu_share::exchange(all_buttons);
+                if held_by_trainer != 0 {
+                    for pad in pads.iter_mut().flatten() {
+                        pad.buttons &= !held_by_trainer;
+                    }
                 }
             }
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            keys
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let blocked = menu_input(pads, &keys) || larp_gpu::pipeline::holding_input();
+        let events = self.state().poll(&self.devices, *pads, keys, blocked);
         stats::polled();
         self.deliver(events);
     }
@@ -814,6 +848,9 @@ impl State {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
+        }
+        if !mapped {
+            mouse::discard_presses();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
@@ -1481,7 +1518,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1652,38 +1689,53 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
+    /// Cache virtual-key translations for the active keyboard layout.
     pub(super) fn keys() -> Vec<KeyState> {
-        let mut down = Vec::new();
-        if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+        use std::cell::RefCell;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MapVirtualKeyExW};
+
+        thread_local! {
+            static SCAN_CODES: RefCell<(usize, [u32; 256])> = const { RefCell::new((0, [0; 256])) };
+        }
+        let Some(thread) = focused_thread() else {
+            return Vec::new();
+        };
+        // SAFETY: plain query of the foreground thread's keyboard layout.
+        let layout = unsafe { GetKeyboardLayout(thread) };
+        SCAN_CODES.with_borrow_mut(|(cached_layout, codes)| {
+            if *cached_layout != layout as usize {
+                // SAFETY: plain queries for this keyboard layout.
+                *codes = std::array::from_fn(|vk| unsafe {
+                    MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC_EX, layout)
+                });
+                *cached_layout = layout as usize;
+            }
+            // Report the left/right modifiers and omit mouse virtual keys.
+            (0x08..=0xFE_u8)
+                .filter(|vk| !(0x10..=0x12).contains(vk))
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                .collect();
-            down.extend(held);
-        }
-        down.into_iter()
-            .map(|vk| KeyState {
-                // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                virtual_key: vk,
-                // shortcut: no characters (code point 0);
-                // the title reads scan codes and virtual keys only.
-                ..Default::default()
-            })
-            .collect()
+                .map(|vk| KeyState {
+                    scan_code: codes[usize::from(vk)],
+                    virtual_key: vk,
+                    // shortcut: no characters (code point 0).
+                    ..Default::default()
+                })
+                .collect()
+        })
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
+        focused_thread().is_some()
+    }
+
+    fn focused_thread() -> Option<u32> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+            (thread != 0 && process == GetCurrentProcessId()).then_some(thread)
         }
     }
 

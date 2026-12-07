@@ -759,8 +759,6 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory).
 fn sweep() {
     tick();
-    // Staged views, every few frames (`crate::descriptor::stage`).
-    crate::descriptor::stage::sweep();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -772,7 +770,11 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
-    crate::shadow::let_go_idle();
+    let figures = crate::cardmem::figures();
+    if let Some(f) = figures {
+        trim_spare_scratch(f.budget);
+    }
+    crate::shadow::let_go_idle(figures);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2897,6 +2899,11 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_LOW_CARD: u64 = 32 << 20;
+
+fn scratch_card_cap(budget: u64) -> u64 {
+    if crate::cardmem::low(budget) { SPARE_LOW_CARD } else { SPARE_MOST }
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -2942,36 +2949,73 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, bool)>,
     bytes: u64,
+    card_bytes: u64,
+    card_cap: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, card_bytes: 0, card_cap: SPARE_MOST }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
-        self.bytes -= size;
-        Some(self.kept.remove(at).0)
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
+        Some(self.remove(at).0)
     }
 
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+    fn remove(&mut self, at: usize) -> (T, u64) {
+        let (thing, size, card) = self.kept.remove(at);
+        self.bytes -= size;
+        if card {
+            self.card_bytes -= size;
+        }
+        (thing, size)
+    }
+
+    /// Keeps `thing` if its bytes fit in the spare cache.
+    fn give(&mut self, thing: T, size: u64, card: bool) -> Option<T> {
+        if self.bytes + size > SPARE_MOST || card && self.card_bytes + size > self.card_cap {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        if card {
+            self.card_bytes += size;
+        }
+        self.kept.push((thing, size, card));
         None
+    }
+
+    fn trim_card(&mut self, cap: u64) -> Vec<(T, u64)> {
+        self.card_cap = cap;
+        let mut freed = Vec::new();
+        while self.card_bytes > cap {
+            let at = self.kept.iter().position(|(_, _, card)| *card).unwrap();
+            freed.push(self.remove(at));
+        }
+        freed
     }
 }
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+fn trim_spare_scratch(budget: u64) {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let freed = spare.trim_card(scratch_card_cap(budget));
+        for (_, size) in &freed {
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(*size, Ordering::Relaxed);
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(*size, Ordering::Relaxed);
+        }
+        freed
+    };
+    drop(freed);
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -2983,6 +3027,14 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         return Some(chunk);
     }
     let (buffer, data, card) = scratch_buffer(host, size)?;
+    if card {
+        static CAP: std::sync::Once = std::sync::Once::new();
+        CAP.call_once(|| {
+            if let Some(budget) = crate::cardmem::policy_budget() {
+                trim_spare_scratch(budget);
+            }
+        });
+    }
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3007,7 +3059,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            let card = chunk.card;
+            match spare.give(chunk, size, card) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -3022,6 +3075,21 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+#[test]
+fn low_vram_scratch_cap_trims_only_spare_card_chunks() {
+    let mib = 1 << 20;
+    let mut spare = Spare::new();
+    assert_eq!(spare.give("old card", 64 * mib, true), None);
+    assert_eq!(spare.give("card", 32 * mib, true), None);
+    assert_eq!(spare.give("upload", 32 * mib, false), None);
+    assert_eq!(spare.trim_card(scratch_card_cap(6 << 30)), [("old card", 64 * mib)]);
+    assert_eq!(spare.give("extra card", mib, true), Some("extra card"));
+    assert_eq!(spare.take(32 * mib), Some("upload"));
+    assert_eq!(spare.take(32 * mib), Some("card"));
+    assert_eq!(spare.give("card again", 32 * mib, true), None);
+    assert_eq!(scratch_card_cap(8 << 30), 128 * mib);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -4642,15 +4710,22 @@ impl ReadSettle {
     }
 }
 
-/// With the present sent ahead ([`late`]), leave more time between forced
-/// settles when the card has room to keep idle host objects around.
+/// With the present sent ahead ([`late`]), settle for pressure, or for
+/// idle shadows after giving natural gaps more time to do the work.
 const SWEEP_SETTLE_MS: u64 = 5_000;
 const SWEEP_SETTLE_HEADROOM_MS: u64 = 15_000;
 
-fn sweep_settle_due(elapsed: u64, figures: impl FnOnce() -> Option<crate::cardmem::Figures>) -> bool {
-    elapsed >= SWEEP_SETTLE_HEADROOM_MS
-        || elapsed >= SWEEP_SETTLE_MS
-            && figures().is_none_or(|f| crate::heaps::card_pressure(Some(f)) || f.growth_room() <= f.reserve())
+fn sweep_settle_due(
+    elapsed: u64,
+    figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
+    has_idle: impl FnOnce(crate::cardmem::Figures) -> bool,
+) -> bool {
+    if elapsed < SWEEP_SETTLE_MS {
+        return false;
+    }
+    let Some(f) = figures() else { return true };
+    crate::heaps::card_pressure(Some(f)) || f.growth_room() <= f.reserve()
+        || elapsed >= SWEEP_SETTLE_HEADROOM_MS && has_idle(f)
 }
 
 #[test]
@@ -4663,13 +4738,15 @@ fn sweep_settles_less_often_with_card_memory_headroom() {
     let large = Figures { budget: 12 << 30, system: 12 << 30, used: 0 };
     let in_reserve = Figures { used: large.target() - large.reserve(), ..large };
 
-    assert!(!sweep_settle_due(4_999, || panic!("budget checked before the shortest interval")));
-    assert!(sweep_settle_due(5_000, || Some(near)));
-    assert!(sweep_settle_due(5_000, || Some(over)));
-    assert!(sweep_settle_due(5_000, || Some(in_reserve)));
-    assert!(sweep_settle_due(5_000, || None));
-    assert!(!sweep_settle_due(14_999, || Some(roomy)));
-    assert!(sweep_settle_due(15_000, || Some(roomy)));
+    let no_probe = |_| panic!("idle probe before the headroom interval or under pressure");
+    assert!(!sweep_settle_due(4_999, || panic!("budget checked before the shortest interval"), no_probe));
+    assert!(sweep_settle_due(5_000, || Some(near), no_probe));
+    assert!(sweep_settle_due(5_000, || Some(over), no_probe));
+    assert!(sweep_settle_due(5_000, || Some(in_reserve), no_probe));
+    assert!(sweep_settle_due(5_000, || None, no_probe));
+    assert!(!sweep_settle_due(14_999, || Some(roomy), no_probe));
+    assert!(!sweep_settle_due(15_000, || Some(roomy), |_| false));
+    assert!(sweep_settle_due(15_000, || Some(roomy), |_| true));
 }
 
 /// What the flights in the air may write ([`Line`]'s `written` and
@@ -5933,7 +6010,7 @@ fn late_line(frames: f64) {
              sent before it, so pieces come down inside their own flight where they can); \
              of the settling submissions' steps, {:.0} of {:.0} came before the first one the flights block (those \
              could be done while waiting); settles for the sweep ({} ms with pressure or unknown budget, {} ms with \
-             headroom): {:.2} a frame, {:.1} ms a frame",
+             headroom and idle shadows): {:.2} a frame, {:.1} ms a frame",
             r[0] as f64 / frames,
             r[3] as f64 / 1e3 / n,
             r[1] as f64 / n,
@@ -9369,18 +9446,24 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
+        // Staged views have their own retirement order for live lists.
+        crate::descriptor::stage::sweep();
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
+        // Sweep shadows before this submission starts and after flights land.
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static PROBED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms();
         if !behind {
             sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if sweep_settle_due(now_ms().saturating_sub(SWEPT.load(Ordering::Relaxed)), crate::cardmem::figures) {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
+            SWEPT.store(now, Ordering::Relaxed);
+        } else if sweep_settle_due(now.saturating_sub(SWEPT.load(Ordering::Relaxed)), crate::cardmem::figures, |f| {
+            if now.saturating_sub(PROBED.load(Ordering::Relaxed)) < 1_000 {
+                return false;
+            }
+            PROBED.store(now, Ordering::Relaxed);
+            trim_spare_scratch(f.budget);
+            crate::shadow::has_idle(Some(f))
+        }) {
             #[cfg(feature = "diagnostics")]
             let waiting = std::time::Instant::now();
             self.settle(&mut submitted, WHY_SYNC);

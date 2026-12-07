@@ -154,8 +154,8 @@
 //! (`crate::cardmem`): they may hold what the target leaves. While the
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
-//! the heaps' free space is the budget's reserve and what the use is past
+//! growing, and cold cache entries are dropped until the heaps' free
+//! space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
 //! reserve, which the next textures take. With the use past the target
@@ -167,9 +167,10 @@
 //! use does not fall at once, and dropping while it is above a limit
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
 //! textures went in six seconds with the use unchanged, and nothing was
-//! kept after). On low budgets the cache is discarded at the target so
-//! empty heaps can go back to the system. The budget is checked once a
-//! frame, and also when a texture would need a new heap past the target.
+//! kept after). On low budgets, trimming starts one block earlier and
+//! prefers to empty whole heaps. The cache is discarded at the target.
+//! The budget is checked once a frame, and also when a texture would need
+//! a new heap past the target.
 //! The bytes dropped count as free until their textures can have gone.
 //! Only textures with no users are dropped. The title's pool count never
 //! holds a kept texture: the release counts as before.
@@ -1755,6 +1756,25 @@ struct Store {
     purge: bool,
 }
 
+fn mip_free_space_goal(mut figures: crate::cardmem::Figures) -> u64 {
+    if crate::cardmem::low(figures.budget) {
+        let [main_block, _] = crate::texheap::block_sizes(Some(figures.budget));
+        figures.used = figures.used.saturating_add(main_block);
+    }
+    figures.free_space_goal()
+}
+
+#[test]
+fn low_vram_mip_trim_starts_one_block_earlier() {
+    use crate::cardmem::Figures;
+    let low = Figures { budget: 6 << 30, system: 6 << 30, used: 0 };
+    let low = Figures { used: low.target() - low.reserve(), ..low };
+    assert_eq!(low.free_space_goal(), 0);
+    assert_eq!(mip_free_space_goal(low), 16 << 20);
+    let roomy = Figures { budget: 8 << 30, system: 8 << 30, used: 7 << 30 };
+    assert_eq!(mip_free_space_goal(roomy), roomy.free_space_goal());
+}
+
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
@@ -1810,8 +1830,8 @@ impl Store {
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
     fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
-        s.users = s.users.saturating_sub(1);
+        let Some(s) = self.by_name.get_mut(&name).filter(|s| s.users != 0 && Arc::ptr_eq(&s.hosted, hosted)) else { return };
+        s.users -= 1;
         if s.users > 0 {
             return;
         }
@@ -1824,21 +1844,20 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim(0);
+        self.trim(None);
     }
 
-    /// Drops kept textures, least recently kept first, until the host
-    /// textures' heaps have the free space the card's budget asks for
+    /// Drops kept textures until their heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. `growth` bypasses the frame check when an allocation
+    /// is kept. An allocation request bypasses the frame check when it
     /// has already failed to find room in the heaps it can use.
-    fn trim(&mut self, growth: u64) {
+    fn trim(&mut self, request: Option<(u64, u32)>) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if growth == 0 && self.looked == Some(frame) {
+        if request.is_none() && self.looked == Some(frame) {
             if self.purge {
                 while self.drop_oldest(frame).is_some() {}
             }
@@ -1859,23 +1878,68 @@ impl Store {
             while self.drop_oldest(frame).is_some() {}
             return;
         };
-        let reserve_shortfall = f.free_space_goal().saturating_sub(heaps.saturating_sub(taken));
+        let low = crate::cardmem::low(f.budget);
+        let reserve_shortfall = mip_free_space_goal(f).saturating_sub(heaps.saturating_sub(taken));
         // Free space in other pools or split into smaller holes cannot
         // serve this allocation. Allow an extra trim of up to one heap.
-        let allocation_shortfall = if growth > f.growth_room() { growth } else { 0 };
+        let allocation_shortfall = request.map_or(0, |(growth, _)| if growth > f.growth_room() { growth } else { 0 });
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let mut remaining = reserve_shortfall.max(allocation_shortfall).saturating_sub(going);
+        if low && remaining > 0 {
+            for heap in self.cold_heaps(request.map(|(_, pool)| pool)) {
+                for since in heap {
+                    if let Some(bytes) = self.drop_kept(frame, since) {
+                        remaining = remaining.saturating_sub(bytes);
+                    }
+                }
+                if remaining == 0 {
+                    return;
+                }
+            }
+        }
         while remaining > 0 {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             remaining = remaining.saturating_sub(bytes);
         }
     }
 
+    /// Prefer heaps whose newest cache entry is oldest. The allocator's
+    /// count includes active textures and retired textures still in flight.
+    fn cold_heaps(&self, pool: Option<u32>) -> Vec<Vec<u64>> {
+        let mut heaps: HashMap<usize, (usize, Vec<u64>)> = HashMap::new();
+        for (&since, name) in &self.kept {
+            let Some(s) = self.by_name.get(name).filter(|s| s.users == 0 && s.since == since) else { continue };
+            let Some(heap) = s.hosted.made().and_then(crate::texheap::texture_heap) else { continue };
+            if pool.is_some_and(|pool| heap.pool != pool) {
+                continue;
+            }
+            let (count, entries) = heaps.entry(heap.address).or_default();
+            *count = (*count).max(heap.allocations);
+            entries.push(since);
+        }
+        let mut cold: Vec<_> = heaps.into_values().filter_map(|(count, entries)| (count == entries.len()).then_some(entries)).collect();
+        cold.sort_unstable_by_key(|entries| entries.last().copied());
+        cold
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        while let Some((&since, _)) = self.kept.first_key_value() {
+            if let Some(bytes) = self.drop_kept(frame, since) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    fn drop_kept(&mut self, frame: u64, since: u64) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
+        let s = self.by_name.get(&name)?;
+        if s.users != 0 || s.since != since {
+            return None;
+        }
+        let s = self.by_name.remove(&name).unwrap();
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         let started = crate::host::started();
         if let Some(g) = self.going.back_mut().filter(|g| g.0 == started && g.1 == frame) {
@@ -1900,13 +1964,13 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim(0));
+    with_mips(|m| m.store.trim(None));
 }
 
 /// The allocator has no suitable free piece. This path can run while a
 /// texture or descriptor lock is held, so it tries the handles' lock
 /// without waiting. Release and submission also check for pressure.
-pub(crate) fn trim_for_allocation(growth: u64) {
+pub(crate) fn trim_for_allocation(growth: u64, pool: u32) {
     use std::sync::TryLockError;
     let mut mips = match MIPS.try_lock() {
         Ok(guard) => guard,
@@ -1914,7 +1978,7 @@ pub(crate) fn trim_for_allocation(growth: u64) {
         Err(TryLockError::WouldBlock) => return,
     };
     if let Some(m) = mips.as_mut() {
-        m.store.trim(growth);
+        m.store.trim(Some((growth, pool)));
     }
 }
 
@@ -2861,7 +2925,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        f.free_space_goal() >> 20
+                        mip_free_space_goal(f) >> 20
                     )
                 });
                 format!(
