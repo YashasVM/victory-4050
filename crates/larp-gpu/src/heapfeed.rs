@@ -193,7 +193,7 @@ pub(crate) struct Queued {
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
-    /// [`Staging::taken`] decrements `waiting` once per cut.
+    /// [`Staging::taken`] subtracts this many cuts from the arena's waiting count.
     pieces: u32,
 }
 
@@ -1752,21 +1752,6 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Invokes `on_taken(arena)` once per original staging cut represented by
-/// `queued` (accounting for coalesced [`Queued::pieces`]).
-fn take_queued_pieces<T>(
-    queued: &[T],
-    mut arena_and_pieces: impl FnMut(&T) -> (Option<usize>, u32),
-    mut on_taken: impl FnMut(Option<usize>),
-) {
-    for q in queued {
-        let (arena, pieces) = arena_and_pieces(q);
-        for _ in 0..pieces {
-            on_taken(arena);
-        }
-    }
-}
-
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
@@ -1777,7 +1762,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        for q in &queued {
+            feed.staging.taken(q.arena, q.pieces, number);
+        }
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1799,7 +1786,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             return;
         }
         let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        for q in &queued {
+            feed.staging.taken(q.arena, q.pieces, number);
+        }
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
@@ -1944,10 +1933,8 @@ mod tests {
     }
 
     #[test]
-    fn staging_taken_decremented_once_per_coalesced_cut() {
-        // Mirrors `Staging::cut_current` (+1 waiting per cut) and `Staging::taken`
-        // (-1 waiting per call) across 2 arenas plus standalone (`arena: None`) cuts,
-        // exercising the exact `take_queued_pieces` drain helper used by `take_for_send` and `send`.
+    fn coalesced_copies_account_for_all_original_cuts() {
+        // Two arenas plus standalone cuts, with one accounting operation per copy.
         struct Entry {
             arena: Option<usize>,
             offset: u64,
@@ -2011,18 +1998,15 @@ mod tests {
 
         let mut taken_per_arena = [0u32; 2];
         let mut taken_none = 0u32;
-        take_queued_pieces(
-            &queued,
-            |e| (e.arena, e.pieces),
-            |arena| match arena {
+        for entry in queued {
+            match entry.arena {
                 Some(i) => {
-                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
-                    waiting[i] -= 1;
-                    taken_per_arena[i] += 1;
+                    waiting[i] -= entry.pieces;
+                    taken_per_arena[i] += entry.pieces;
                 }
-                None => taken_none += 1,
-            },
-        );
+                None => taken_none += entry.pieces,
+            }
+        }
         assert_eq!(waiting, [0, 0]);
         assert_eq!(taken_per_arena, cuts_per_arena);
         assert_eq!(taken_none, standalone_cuts);

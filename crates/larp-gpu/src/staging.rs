@@ -69,6 +69,11 @@ struct Usage {
 }
 
 impl Usage {
+    fn taken(&mut self, pieces: u32, number: u64) {
+        self.waiting = self.waiting.saturating_sub(pieces);
+        self.sent_in = self.sent_in.max(number);
+    }
+
     fn reusable(&self, finished: u64) -> bool {
         self.waiting == 0 && self.sent_in <= finished
     }
@@ -191,14 +196,11 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
-    /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
-    /// submission `number`: the arena is used again once that one has
-    /// finished. Nothing for a buffer of its own.
-    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+    /// Original cuts from `arena` taken by submission `number`, possibly
+    /// represented by one coalesced copy. Nothing for a buffer of its own.
+    pub(crate) fn taken(&mut self, arena: Option<usize>, pieces: u32, number: u64) {
         if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
-            usage.sent_in = usage.sent_in.max(number);
+            self.arenas[i].as_mut().unwrap().usage.taken(pieces, number);
         }
     }
 
@@ -254,6 +256,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn coalesced_copy_retires_every_cut_at_the_highest_submission() {
+        let mut usage = Usage { waiting: 7, sent_in: 12, idle_since: None };
+        usage.taken(5, 14);
+        assert_eq!(usage.waiting, 2);
+        assert!(!usage.reusable(14));
+        usage.taken(2, 13);
+        assert!(!usage.reusable(13));
+        assert!(usage.reusable(14));
+    }
+
+    #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
         assert!(!usage.expired(12, 0));
@@ -275,20 +288,20 @@ mod tests {
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
-            staging.taken(piece.arena, 7);
+            staging.taken(piece.arena, 1, 7);
         }
         let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
         assert!(staging.trim(7, IDLE_MS).is_empty());
-        staging.taken(first.arena, 8);
+        staging.taken(first.arena, 1, 8);
         assert!(staging.trim(7, IDLE_MS * 2).is_empty());
         assert!(staging.trim(8, IDLE_MS * 3).is_empty());
         let released = staging.trim(8, IDLE_MS * 4);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
-        staging.taken(active.arena, 9);
+        staging.taken(active.arena, 1, 9);
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
