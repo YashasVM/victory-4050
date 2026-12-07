@@ -212,17 +212,22 @@ fn lower_budget() {
         }
         return;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    let mut raw = [0u64; CATEGORIES];
+    for (i, slot) in raw.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = scale_budget(c[0], asked, own);
-            at.write_volatile(c[1]);
-        }
+        *slot = unsafe { at.read_volatile() };
+    }
+    let scaled = scale_categories(&raw, asked, own);
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        c[0] = raw[i];
+        c[1] = scaled[i];
+        // SAFETY: as above.
+        unsafe { at.write_volatile(c[1]) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -245,6 +250,34 @@ fn scale_budget(bytes: u64, asked: u64, own: u64) -> u64 {
     whole_pages((u128::from(bytes) * u128::from(asked) / u128::from(own)) as u64)
 }
 
+/// Categories up to this size (props, interiors, cutscene geometry) stay intact
+/// whenever possible so small geometry pools never starve.
+const KEEP_CATEGORY_UP_TO: u64 = 128 << 20;
+
+/// Keeps all category budgets intact when their total already fits in `asked`.
+/// Otherwise preserves small geometry/prop categories first and trims large
+/// texture categories to fit `asked`.
+fn scale_categories(raw: &[u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {
+    let total: u64 = raw.iter().copied().sum();
+    if total == 0 || total <= asked {
+        return *raw;
+    }
+    let small_total: u64 = raw.iter().copied().filter(|&b| b <= KEEP_CATEGORY_UP_TO).sum();
+    let large_total = total.saturating_sub(small_total);
+    if small_total < asked && large_total > 0 {
+        let large_room = asked - small_total;
+        return std::array::from_fn(|i| {
+            let b = raw[i];
+            if b <= KEEP_CATEGORY_UP_TO {
+                b
+            } else {
+                scale_budget(b, large_room, large_total)
+            }
+        });
+    }
+    std::array::from_fn(|i| scale_budget(raw[i], asked, own))
+}
+
 #[cfg(test)]
 #[test]
 fn automatic_budget_scales_categories_in_whole_pages() {
@@ -256,6 +289,19 @@ fn automatic_budget_scales_categories_in_whole_pages() {
     assert_eq!(scale_budget(own, asked, own), asked);
     assert_eq!(scale_budget(51 * page, asked, own), 18 * page);
     assert_eq!(scale_budget(1 << 30, asked, own), 378 << 20);
+
+    // Series S categories sum to 1,446 MiB: must stay 100% intact under 2,163 MiB.
+    let series_s = [
+        1029 << 20, 96 << 20, 100 << 20, 80 << 20, 100 << 20,
+        16 << 20, 8 << 20, 16 << 20, 1 << 20, 0,
+    ];
+    assert_eq!(scale_categories(&series_s, 2163 << 20, 3977 << 20), series_s);
+
+    // Tight manual budget (1,000 MiB): small prop/interior categories stay intact,
+    // only the 1,029 MiB large category is trimmed to 583 MiB.
+    let tight = scale_categories(&series_s, 1000 << 20, 3977 << 20);
+    assert_eq!(tight[1..], series_s[1..]);
+    assert_eq!(tight[0], (1000 - 417) << 20);
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
