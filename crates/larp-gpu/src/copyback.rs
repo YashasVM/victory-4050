@@ -247,12 +247,11 @@ pub(crate) fn behind(
     let mut to = Vec::new();
     let mut from = Vec::new();
     for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
+        if let Some([there, back]) = crate::barriers::bracket_first_copy(copy) {
             moved.push(Arc::as_ptr(copy) as usize);
+            to.push(there);
+            from.push(back);
         }
-        to.extend(there);
-        from.extend(back);
     }
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).

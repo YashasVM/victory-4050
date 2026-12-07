@@ -320,6 +320,13 @@ fn readback_write_ranges_on_hardware() {
     {
         guest.fill(0..SIZE, 0);
         let shadow = guest.create();
+        let address = guest.address() as u64;
+        let scoped = shadow::barrier_copy(1, address, SIZE as u64).unwrap();
+        assert!(Arc::ptr_eq(&shadow, &scoped));
+        assert!(shadow::barrier_copy(2, address, SIZE as u64).is_none());
+        shadow::register(2, address + 64, 64);
+        assert!(shadow::barrier_copy(1, address, SIZE as u64).is_none());
+        shadow::unregister(2, address + 64);
         let rb = shadow.readback().unwrap();
         let seq = rb.seq.load(Relaxed);
         let before = counts();

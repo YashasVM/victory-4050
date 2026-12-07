@@ -34,7 +34,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
+use crate::barriers::{
+    self, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, Buffer, Global, SYNC_ALL, SYNC_COPY,
+};
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
 
@@ -362,6 +366,8 @@ pub(super) struct Copy {
     rb: Arc<Readback>,
     /// Holds the card buffer until the copy has run.
     shadow: Arc<Shadow>,
+    /// All declarations for this generation named the same non-aliased buffer.
+    unique_source: bool,
     buffer: ID3D12Resource,
     /// Sorted, joined ranges copied, as offsets in the object.
     ranges: Vec<(usize, usize)>,
@@ -413,7 +419,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64, frame: u64) -
             rb.buffers.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| !b.expired(finished, frame));
         }
     }
-    let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
+    let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>, bool)> = Vec::new();
     for run in runs {
         for Writes { shadow, mut ranges } in run.readback_writes() {
             let Some(rb) = shadow.readback().cloned() else { continue };
@@ -425,9 +431,15 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64, frame: u64) -
             if ranges.is_empty() {
                 continue;
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
+            match writes.iter_mut().find(|(object, ..)| Arc::ptr_eq(object, &rb)) {
+                Some((_, source, merged, unique)) => {
+                    *unique &= Arc::ptr_eq(source, &shadow);
+                    merged.extend(ranges);
+                }
+                None => {
+                    let unique = crate::regions::pool_range_of(rb.start).is_none();
+                    writes.push((rb, shadow, ranges, unique));
+                }
             }
         }
     }
@@ -435,7 +447,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64, frame: u64) -
         add(WRITER_SUBMISSIONS, 1);
     }
     let mut out = Vec::with_capacity(writes.len());
-    for (rb, shadow, ranges) in writes {
+    for (rb, shadow, ranges, unique_source) in writes {
         if !*rb.lock_alive() {
             continue;
         }
@@ -447,6 +459,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64, frame: u64) -
         out.push(Copy {
             rb,
             shadow,
+            unique_source,
             buffer,
             ranges,
             #[cfg(feature = "diagnostics")]
@@ -468,22 +481,40 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64, frame: u64) -
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            out.push(Copy { rb, shadow, unique_source: false, buffer, ranges: vec![(0, len)], verify: Some(v) });
         }
     }
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Records `copies` behind the submission's shader or copy writes.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
+    }
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if copies.iter().all(|c| c.unique_source) {
+            // Readback declarations cover shader UAV writes and copies. ALL also
+            // includes the post-copy barrier of a writer in the same submission.
+            let scope = Global {
+                sync: [SYNC_ALL, SYNC_COPY],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+            };
+            let buffers: Vec<_> = copies.iter().map(|c| Buffer::new(&c.shadow.buffer, scope)).collect();
+            barriers::record_buffers(&list7, &buffers);
+        } else {
+            barriers::order_readback(&list7);
+        }
+    } else {
+        // SAFETY: an open list. Host lists normally expose the enhanced-barrier interface.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
     }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies within the object's card
     // buffer and is packed into the staging buffer.
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             let mut offset = 0;
             for &(from, to) in &c.ranges {
