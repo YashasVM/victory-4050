@@ -101,7 +101,7 @@ public static class BenchWin32 {
     $env:LARP_SHADER_REPLACE = 'C:\Users\ADMIN\code\larp\target\shader-replace'
     $dlssDir = Join-Path (Split-Path $LarpExe) 'dlss'
     if (Test-Path (Join-Path $dlssDir 'nvngx_dlss.dll')) { $env:LARP_DLSS_PATH = $dlssDir }
-    if (-not $env:LARP_PIPELINE_WORKERS) { $env:LARP_PIPELINE_WORKERS = '4' }
+    if (-not $env:LARP_PRELOAD_THREADS)  { $env:LARP_PRELOAD_THREADS  = '4' }
     if (-not $NoCapture) {
         $env:LARP_CAPTURE = $captureDir
     } else {
