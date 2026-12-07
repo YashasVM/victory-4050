@@ -246,6 +246,26 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) len: u64,
 }
 
+/// The piece copies are a prefix with destinations disjoint from the rest.
+fn send_copy_batch<T>(
+    copies: &[T],
+    piece_count: usize,
+    tiles: Option<u64>,
+    mut send: impl FnMut(&[T]),
+    wait_for_tiles: impl FnOnce(u64),
+) {
+    if let Some(value) = tiles {
+        let (pieces, independent) = copies.split_at(piece_count);
+        if !independent.is_empty() {
+            send(independent);
+        }
+        wait_for_tiles(value);
+        send(pieces);
+    } else {
+        send(copies);
+    }
+}
+
 #[derive(Default)]
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
@@ -479,6 +499,39 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    #[test]
+    fn copy_batch_sends_disjoint_copies_before_pending_tiles_in_fifo_order() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Copies(Vec<&'static str>),
+            Wait(u64),
+        }
+        use Event::{Copies, Wait};
+
+        let pieces = ["piece first", "piece second"];
+        let independent = ["owned first", "owned second", "heap first", "heap second"];
+        let copies = [pieces.as_slice(), independent.as_slice()].concat();
+        let events = |copies: &[&'static str], piece_count, tiles| {
+            let events = std::cell::RefCell::new(Vec::new());
+            send_copy_batch(
+                copies,
+                piece_count,
+                tiles,
+                |batch| events.borrow_mut().push(Copies(batch.to_vec())),
+                |value| events.borrow_mut().push(Wait(value)),
+            );
+            events.into_inner()
+        };
+
+        assert_eq!(
+            events(&copies, pieces.len(), Some(7)),
+            [Copies(independent.to_vec()), Wait(7), Copies(pieces.to_vec())]
+        );
+        assert_eq!(events(&copies, pieces.len(), None), [Copies(copies.clone())]);
+        assert_eq!(events(&pieces, pieces.len(), Some(7)), [Wait(7), Copies(pieces.to_vec())]);
+        assert_eq!(events(&independent, 0, None), [Copies(independent.to_vec())]);
+    }
 
     fn copy_runs_ref(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
         if copies.is_empty() {
@@ -4153,6 +4206,17 @@ struct Touch {
 }
 
 impl Touch {
+    fn for_submission(
+        late: bool,
+        one_queue: bool,
+        runs: &[&HostList],
+        card: Option<&CardPlan>,
+        noted: &PreludeNotes,
+        from: u64,
+    ) -> Option<Box<Self>> {
+        (late && !one_queue).then(|| Box::new(Self::of(runs, card, noted, from)))
+    }
+
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
@@ -4217,6 +4281,18 @@ impl Touch {
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn single_queue_omits_cross_queue_touch_tracking() {
+    let notes = PreludeNotes { moves: vec![1], read: vec![2] };
+    assert!(Touch::for_submission(true, true, &[], None, &notes, 3).is_none());
+    assert!(Touch::for_submission(false, false, &[], None, &notes, 3).is_none());
+    let touch = Touch::for_submission(true, false, &[], None, &notes, 3).unwrap();
+    assert!(touch.textures[&1].bracket);
+    assert!(touch.fills.contains(&2));
+    assert_eq!(touch.from, 3);
 }
 
 /// What a submission and a flight of the other host queue the card may
@@ -6533,8 +6609,8 @@ impl Host {
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
-    /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
+    /// `small_send` (non-readback), and `heapfeed` copies into one batch.
+    /// If pieces need a tile-mapping wait, heap and owned-buffer copies go first.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -6555,7 +6631,6 @@ impl Host {
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -6590,7 +6665,14 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            let tiles = if pieces.is_empty() { None } else { self.pending_tile_wait() };
+            send_copy_batch(
+                &copies,
+                pieces.len(),
+                tiles,
+                |batch| self.copy_send_refs(number, batch),
+                |value| self.wait_for_tiles(value),
+            );
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -8918,15 +9000,24 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
+        if let Some(value) = self.pending_tile_wait() {
+            self.wait_for_tiles(value);
+        }
+    }
+
+    /// Under the submission lock, take the newest mapping fence value that
+    /// still needs a copy-queue wait. The caller queues the wait before any pieces.
+    fn pending_tile_wait(&self) -> Option<u64> {
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
-            return;
-        }
+        (unsafe { self.tiles_fence.GetCompletedValue() } < value).then_some(value)
+    }
+
+    fn wait_for_tiles(&self, value: u64) {
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
@@ -9617,7 +9708,7 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        let touch = Touch::for_submission(late, crate::queues::one_queue(), runs, card.as_ref(), &noted, submitted[queue]);
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);

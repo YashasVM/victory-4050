@@ -84,8 +84,13 @@ public static class BenchWin32 {
 "@
 
     $inputScript = Join-Path $OutDir 'input_script.txt'
-    $steps = @("# Auto-press A periodically after startup to enter gameplay")
-    for ($t = 15; $t -le $TimeoutSeconds; $t += 15) { $steps += "${t}s press A 200" }
+    $steps = @("# Auto-press A to enter gameplay, hold A to skip opening cutscene, then walk & pan")
+    for ($t = 15; $t -le 180; $t += 12) { $steps += "${t}s press A 250" }
+    for ($t = 185; $t -le $TimeoutSeconds; $t += 10) {
+        $steps += "${t}s press A 1800"
+        $steps += "$($t + 3)s stick l 0 0.7"
+        $steps += "$($t + 6)s stick l 0 0"
+    }
     $steps | Out-File -FilePath $inputScript -Encoding ascii
 
     $logPath = Join-Path $OutDir 'larp_stdout.log'
@@ -177,7 +182,7 @@ public static class BenchWin32 {
 
         if (-not $NoCapture -and $inGame -and $shots.Count -lt 4) {
             $elapsed = ((Get-Date) - $inGameAt).TotalSeconds
-            if ($elapsed -ge ($shots.Count * 7 + 5)) {
+            if ($elapsed -ge ($shots.Count * 12 + 35) -and $draws -ge 500) {
                 # Trigger larp's native D3D12 backbuffer PNG capture via `now` file
                 $beforePngs = @(Get-ChildItem $captureDir -Filter 'frame-*.png' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
                 New-Item -ItemType File -Force -Path (Join-Path $captureDir 'now') | Out-Null
