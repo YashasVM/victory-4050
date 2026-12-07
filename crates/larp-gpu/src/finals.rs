@@ -640,7 +640,9 @@ impl Held {
         let held = self.lock();
         match held.get(&f.start) {
             Some((generation, parts)) if *generation == f.generation => {
-                (b - a) - missing(parts, a, b).iter().map(|r| r.1 - r.0).sum::<usize>()
+                let mut missing = 0usize;
+                for_missing(parts, a, b, |x, y| missing += y - x);
+                (b - a) - missing
             }
             _ => 0,
         }
@@ -680,9 +682,14 @@ fn merge_interval(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
     parts.truncate(write + 1);
 }
 
-/// `[a, b)` without `parts` (in order, apart).
-fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Visits the uncovered parts of the requested range in order, without
+/// allocating an intermediate vector. Callers append into their own buffer.
+fn for_missing(
+    parts: &[(usize, usize)],
+    a: usize,
+    b: usize,
+    mut push: impl FnMut(usize, usize),
+) {
     let mut at = a;
     for &(x, y) in parts {
         if y <= at {
@@ -692,7 +699,7 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
             break;
         }
         if x > at {
-            out.push((at, x));
+            push(at, x);
         }
         at = at.max(y);
         if at >= b {
@@ -700,9 +707,8 @@ fn missing(parts: &[(usize, usize)], a: usize, b: usize) -> Vec<(usize, usize)> 
         }
     }
     if at < b {
-        out.push((at, b));
+        push(at, b);
     }
-    out
 }
 
 /// Which reader brings a host copy up to date ([`refresh`]).
@@ -761,16 +767,17 @@ pub(crate) fn refresh(
             if entry.0 != f.generation {
                 *entry = (f.generation, Vec::new());
             }
-            let wanted = missing(&entry.1, a, b);
+            #[cfg(feature = "diagnostics")]
+            let upload_from = upload.len();
+            for_missing(&entry.1, a, b, |x, y| upload.push((x, y, f)));
             #[cfg(feature = "diagnostics")]
             {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
+                let taking: usize = upload[upload_from..].iter().map(|r| r.1 - r.0).sum();
                 if taking < b - a {
                     skipped[f.class as usize] += b - a - taking;
                     passed.push(f);
                 }
             }
-            upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
             at = b;
         }
         if at < to {
@@ -1626,5 +1633,42 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+}
+
+#[cfg(test)]
+mod missing_append_tests {
+    use super::*;
+
+    #[test]
+    fn appends_uncovered_ranges_without_growing_reserved_storage() {
+        let parts = [(10, 20), (30, 40)];
+        let mut out = Vec::with_capacity(3);
+        let capacity = out.capacity();
+
+        for_missing(&parts, 0, 50, |a, b| out.push((a, b)));
+
+        assert_eq!(out, [(0, 10), (20, 30), (40, 50)]);
+        assert_eq!(out.capacity(), capacity);
+    }
+
+    #[test]
+    fn uncovered_ranges_preserve_clipping_and_empty_cases() {
+        let parts = [(10, 20), (30, 40)];
+        let mut out = Vec::new();
+
+        for_missing(&parts, 15, 35, |a, b| out.push((a, b)));
+        assert_eq!(out, [(20, 30)]);
+
+        out.clear();
+        for_missing(&parts, 12, 18, |a, b| out.push((a, b)));
+        assert!(out.is_empty());
+
+        for_missing(&parts, 20, 20, |a, b| out.push((a, b)));
+        assert!(out.is_empty());
+
+        out.clear();
+        for_missing(&parts, 0, 10, |a, b| out.push((a, b)));
+        assert_eq!(out, [(0, 10)]);
     }
 }
