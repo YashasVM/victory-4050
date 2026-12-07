@@ -112,7 +112,8 @@ public static class BenchWin32 {
     } else {
         Remove-Item Env:LARP_CARD_TIMES -ErrorAction SilentlyContinue
     }
-    if (-not $env:LARP_PIPELINE_WAIT_MS) { $env:LARP_PIPELINE_WAIT_MS = '8' }
+    if (-not $env:LARP_RESOLUTION)       { $env:LARP_RESOLUTION       = '1920x1080' }
+    if (-not $env:LARP_PIPELINE_WAIT_MS) { $env:LARP_PIPELINE_WAIT_MS = '0' }
     $env:LARP_SKIP_BINK = '1'
     $env:LARP_CONTROLS = 'auto'
     $env:LARP_INPUT_SCRIPT = $inputScript
