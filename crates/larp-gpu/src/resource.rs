@@ -1934,6 +1934,12 @@ impl HostTexture {
         }
     }
 
+    /// The submitted layout of subresource zero.
+    pub(crate) fn first_layout(&self) -> u32 {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        layouts.each.first().copied().unwrap_or(layouts.all)
+    }
+
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {

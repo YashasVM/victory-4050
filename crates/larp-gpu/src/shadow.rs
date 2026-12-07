@@ -2609,6 +2609,13 @@ impl Shadow {
         self.readback.as_ref()
     }
 
+    /// Compacted-size copies into a dedicated shared mirror can use enhanced
+    /// barriers. Device-local mirrors can be named by legacy transitions
+    /// when they are refreshed, and loose windows have several backing kinds.
+    pub(crate) fn scoped_post_destination(&self) -> bool {
+        !self.window && !self.fed && !self.owned && !self.uploaded() && self.card.is_none()
+    }
+
     /// Whether this is the copy of a buffer object of `crate::bufobj`'s
     /// class ([`Shadow::uploaded_copy`]).
     pub(crate) fn uploaded(&self) -> bool {
@@ -4470,6 +4477,28 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 #[track_caller]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
+}
+
+/// A barrier may name an existing, dedicated GPU-owned copy of an exact
+/// resource registration. GPU-owned windows, aliases, and overlapping
+/// registrations can route accesses through another backing.
+pub(crate) fn barrier_copy(resource: usize, start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = start.checked_add(len)?;
+    if !crate::regions::in_taken(start as usize, len as usize)
+        || crate::regions::pool_range_of(start as usize).is_some()
+        || crate::pieces::holds(start, len)
+    {
+        return None;
+    }
+    let map = buffers();
+    let key = (start, resource);
+    let entry = map.get(&key)?;
+    let copy = entry.shadow.as_ref()?;
+    if !entry.taken || entry.object.is_some() || entry.end != end || copy.span() != (start, len) {
+        return None;
+    }
+    let overlaps = map.range(..(end, 0)).rev().any(|(other, entry)| *other != key && entry.end > start);
+    (!overlaps).then(|| copy.clone())
 }
 
 /// A lookup for the raw-address directory, which may keep loose windows
