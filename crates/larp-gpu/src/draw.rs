@@ -483,6 +483,8 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// A shared run of null words per heap, for this host list only.
+    null_lists: crate::host::FastMap<(u64, usize), ScratchSpan>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -859,6 +861,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.null_lists.clear();
         self.tables_gone = true;
     }
 }
@@ -969,6 +972,8 @@ struct Built {
     /// the byte offset there.
     chunk: usize,
     offset: u64,
+    /// A longer copy of these same words with null padding.
+    padded: Option<ScratchSpan>,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
@@ -1048,6 +1053,7 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.padded = None;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1145,9 +1151,8 @@ enum At {
 }
 
 /// Where a stage's bind reads a table's list ([`State::table_lists`]): the
-/// root parameter, the list's words (the table's, or the stage's own: the
-/// table's with unsigned twins in place, or longer than the table), and
-/// where they lie.
+/// root parameter, the list's words (the table's, shared nulls, or the
+/// stage's own substitutions), and where they lie.
 struct Placed {
     slot: u8,
     source: Source,
@@ -1158,9 +1163,62 @@ struct Placed {
 
 #[derive(Clone, Copy)]
 enum Source {
+    /// The table's words, padded with nulls if the placed length is longer.
     Table(At),
+    Null,
     /// From this word of `Scratch::words` on.
     Own(usize),
+}
+
+#[derive(Clone, Copy)]
+struct ScratchSpan {
+    len: usize,
+    chunk: usize,
+    offset: u64,
+}
+
+impl ScratchSpan {
+    fn fitting(cached: Option<Self>, len: usize) -> Option<Self> {
+        cached.filter(|span| span.len >= len)
+    }
+}
+
+/// Copies the table prefix and fills the rest with the null descriptor word.
+fn pad_words(to: &mut [std::mem::MaybeUninit<u32>], prefix: &[u32], null: u32) {
+    let (head, tail) = to.split_at_mut(prefix.len());
+    // SAFETY: head has room for the entire prefix, and the slices are disjoint.
+    unsafe { std::ptr::copy_nonoverlapping(prefix.as_ptr(), head.as_mut_ptr().cast(), prefix.len()) };
+    tail.fill(std::mem::MaybeUninit::new(null));
+}
+
+#[test]
+fn table_padding_shares_larger_spans_and_keeps_the_prefix() {
+    let mut words = [std::mem::MaybeUninit::new(u32::MAX); 5];
+    let values = |words: &[std::mem::MaybeUninit<u32>]| {
+        // SAFETY: every word is initialized in the array and by pad_words.
+        words.iter().map(|word| unsafe { word.assume_init() }).collect::<Vec<_>>()
+    };
+    pad_words(&mut words, &[], 41);
+    assert_eq!(values(&words), [41; 5]);
+    pad_words(&mut words, &[7, 9], 41);
+    assert_eq!(values(&words), [7, 9, 41, 41, 41]);
+    let cached = Some(ScratchSpan { len: 5, chunk: 2, offset: 16 });
+    let reused = ScratchSpan::fitting(cached, 3).unwrap();
+    assert_eq!((reused.chunk, reused.offset), (2, 16));
+    assert!(ScratchSpan::fitting(cached, 6).is_none());
+    assert!(ScratchSpan::fitting(None, 3).is_none());
+}
+
+#[test]
+fn null_list_cache_is_scoped_to_the_host_list_and_heap() {
+    let mut state = Box::<State>::default();
+    let span = ScratchSpan { len: 5, chunk: 2, offset: 16 };
+    state.null_lists.insert((10, 20), span);
+    assert!(state.null_lists.contains_key(&(10, 20)));
+    assert!(!state.null_lists.contains_key(&(11, 20)));
+    assert!(!state.null_lists.contains_key(&(10, 21)));
+    state.clear();
+    assert!(state.null_lists.is_empty());
 }
 
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
@@ -2276,6 +2334,7 @@ impl State {
             lent,
             singles,
             list_views,
+            null_lists,
             tables_gone,
             upload_blocks,
             part,
@@ -2346,6 +2405,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        null_lists.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -2815,6 +2875,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
+        self.null_lists.clear();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
@@ -5309,18 +5370,39 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let plain = twins.is_empty() && viewed.is_empty();
+            if reach > built.count && (!plain || reach as usize > len) {
+                once!(
+                    slot,
+                    reach,
+                    count = built.count,
+                    "table entry: a stage names or selects one at or past the table's size, it reads the null \
+                     slot"
+                );
+            }
+            if plain && built.entries.is_empty() {
+                let len = len.max(reach as usize);
+                let (chunk, offset) = self.null_list(list, heap_key, host, len)?;
+                starts.push(Placed { slot, source: Source::Null, len, chunk, offset });
+            } else if plain && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
+            } else if plain {
+                let len = reach as usize;
+                let cached = ScratchSpan::fitting(built.padded, len);
+                let span = if let Some(span) = cached {
+                    span
+                } else {
+                    let (chunk, offset, to) = self.place(list, heap_key, host, len)?;
+                    let built = self.built_mut(compute, at);
+                    // SAFETY: `place` reserved these words exclusively for this list.
+                    let to = unsafe { std::slice::from_raw_parts_mut(to.cast(), len) };
+                    pad_words(to, &built.words, host.title_null());
+                    let span = ScratchSpan { len, chunk, offset };
+                    built.padded = Some(span);
+                    span
+                };
+                starts.push(Placed { slot, source: Source::Table(at), len, chunk: span.chunk, offset: span.offset });
             } else {
-                if reach > built.count {
-                    once!(
-                        slot,
-                        reach,
-                        count = built.count,
-                        "table entry: a stage names or selects one at or past the table's size, it reads the null \
-                         slot"
-                    );
-                }
                 let start = words.len();
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
@@ -5363,6 +5445,7 @@ impl State {
                     let k = (dword / 8) as usize;
                     let word = match placed.source {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
+                        Source::Null => None,
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
                     };
                     if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
@@ -5377,8 +5460,8 @@ impl State {
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
-            words.push(host.title_null());
-            starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
+            let (chunk, offset) = self.null_list(list, heap_key, host, 1)?;
+            starts.push(Placed { slot: 0, source: Source::Null, len: 1, chunk, offset });
         }
         // The stage's own lists, together.
         if !words.is_empty() {
@@ -5389,8 +5472,8 @@ impl State {
                 }
             }
         }
-        // One chunk: that of the stage's own lists, written just now, else
-        // that of the first table's list. Lists elsewhere are copied into
+        // One chunk: that of the stage's own substitutions, written just
+        // now, else that of the first list. Lists elsewhere are copied into
         // room taken for them together; if that room is in another chunk
         // (the list's scratch memory has gone on to its next), that chunk
         // is the bind's and the rest follow: three rounds at most, the
@@ -5404,21 +5487,28 @@ impl State {
             let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
-                {
-                    let from: &[u32] = match p.source {
-                        Source::Table(table) => &self.built_ref(compute, table).words,
-                        Source::Own(start) => &words[start..start + p.len],
-                    };
-                    // SAFETY: room for `away` words at `to`, of the list's
-                    // scratch memory, which nothing else writes; `at` and
-                    // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
-                }
+                let prefix: &[u32] = match p.source {
+                    Source::Table(table) => &self.built_ref(compute, table).words,
+                    Source::Null => &[],
+                    Source::Own(start) => &words[start..start + p.len],
+                };
+                // SAFETY: this part of the `away` words belongs to this list.
+                let to = unsafe { std::slice::from_raw_parts_mut(to.add(at).cast(), p.len) };
+                pad_words(to, prefix, host.title_null());
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
                     let built = self.built_mut(compute, table);
-                    (built.chunk, built.offset) = (p.chunk, p.offset);
+                    if p.len == built.words.len() {
+                        (built.chunk, built.offset) = (p.chunk, p.offset);
+                    } else if built.padded.is_none_or(|span| span.len <= p.len) {
+                        built.padded = Some(ScratchSpan { len: p.len, chunk: p.chunk, offset: p.offset });
+                    }
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
+                } else if matches!(p.source, Source::Null) {
+                    let key = (list.id(), heap_key);
+                    if self.null_lists.get(&key).is_none_or(|span| span.len <= p.len) {
+                        self.null_lists.insert(key, ScratchSpan { len: p.len, chunk: p.chunk, offset: p.offset });
+                    }
                 }
                 at += p.len;
             }
@@ -5431,6 +5521,7 @@ impl State {
             for p in starts.iter() {
                 let list_words: &[u32] = match p.source {
                     Source::Table(table) => &self.built_ref(compute, table).words,
+                    Source::Null => continue,
                     Source::Own(start) => &words[start..start + p.len],
                 };
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
@@ -5602,7 +5693,11 @@ impl State {
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                built.padded = None;
+                // Empty tables bind a shared null span sized for the stage.
+                if !built.entries.is_empty() {
+                    (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                }
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -5649,6 +5744,7 @@ impl State {
             }
             built.owe();
             if changed {
+                built.padded = None;
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
                     return None;
@@ -5896,6 +5992,25 @@ impl State {
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        Some((chunk, offset))
+    }
+
+    fn null_list(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        len: usize,
+    ) -> Option<(usize, u64)> {
+        let key = (list.id(), heap_key);
+        if let Some(span) = ScratchSpan::fitting(self.null_lists.get(&key).copied(), len) {
+            return Some((span.chunk, span.offset));
+        }
+        let (chunk, offset, to) = self.place(list, heap_key, host, len)?;
+        // SAFETY: `place` reserved these words exclusively for this list.
+        let to = unsafe { std::slice::from_raw_parts_mut(to.cast(), len) };
+        pad_words(to, &[], host.title_null());
+        self.null_lists.insert(key, ScratchSpan { len, chunk, offset });
         Some((chunk, offset))
     }
 

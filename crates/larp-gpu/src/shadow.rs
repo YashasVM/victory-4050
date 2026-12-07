@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
@@ -191,27 +191,112 @@ struct Card {
     /// Hashes of the card side's pieces, compared on the card after
     /// submissions that declare shader writes.
     before: Mutex<CardBefore>,
-    /// Offsets of the copy whose bytes changed on the CPU's side and have
-    /// not gone to the card's side yet.
-    dirty: Mutex<Vec<(usize, usize)>>,
-    /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
-    /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
-    /// Locked inside `dirty`'s lock.
-    sent: Mutex<Vec<(usize, usize, u64)>>,
+    writes: CardWrites,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
 
 impl Card {
     fn new(staging: ID3D12Resource, size: u64, dirty: Vec<(usize, usize)>) -> Self {
-        Self { staging, before: Mutex::default(), dirty: Mutex::new(dirty), sent: Mutex::default(), size }
+        Self { staging, before: Mutex::default(), writes: CardWrites::new(dirty), size }
     }
 
     fn uploads_idle(&self, fetched: u64) -> bool {
-        let dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         // Sent entries are history for copy-back, and can outlive the upload.
-        dirty.is_empty() && self.sent.lock().unwrap_or_else(|e| e.into_inner()).iter().all(|s| s.2 <= fetched)
+        self.writes.lock_if_active().is_none_or(|state| state.dirty.is_empty() && state.sent.iter().all(|s| s.2 <= fetched))
     }
+}
+
+struct CardWrites {
+    // Published while holding state. A reader of false sees an empty
+    // snapshot; a concurrent writer that publishes later is taken on a
+    // subsequent submission. Draining cannot clear a writer's publication.
+    active: AtomicBool,
+    state: Mutex<CardWriteState>,
+}
+
+struct CardWriteState {
+    /// Offsets changed on the CPU's side and still waiting to go up.
+    dirty: Vec<(usize, usize)>,
+    /// Offsets already taken for a numbered send, held for relay copy-back.
+    sent: Vec<(usize, usize, u64)>,
+}
+
+impl CardWrites {
+    fn new(dirty: Vec<(usize, usize)>) -> Self {
+        Self { active: AtomicBool::new(!dirty.is_empty()), state: Mutex::new(CardWriteState { dirty, sent: Vec::new() }) }
+    }
+
+    fn lock_if_active(&self) -> Option<std::sync::MutexGuard<'_, CardWriteState>> {
+        self.active.load(Ordering::Acquire).then(|| self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn changed(&self, from: usize, to: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = state.dirty.is_empty() && state.sent.is_empty();
+        match state.dirty.last_mut() {
+            Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+            _ => state.dirty.push((from, to)),
+        }
+        if was_empty {
+            self.active.store(true, Ordering::Release);
+        }
+    }
+
+    fn take(&self, sent_as: u64, fetched: u64) -> Vec<(usize, usize)> {
+        let Some(mut state) = self.lock_if_active() else {
+            return Vec::new();
+        };
+        let ranges = std::mem::take(&mut state.dirty);
+        state.sent.retain(|s| s.2 > fetched);
+        state.sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+        if state.sent.is_empty() {
+            self.active.store(false, Ordering::Release);
+        }
+        ranges
+    }
+
+    fn relay_skip(&self, from: usize, to: usize, fetched_after: u64) -> Vec<(usize, usize)> {
+        let Some(state) = self.lock_if_active() else {
+            return Vec::new();
+        };
+        state
+            .dirty
+            .iter()
+            .copied()
+            .chain(state.sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
+            .filter(|&(a, b)| a < to && b > from)
+            .collect()
+    }
+}
+
+#[test]
+fn card_write_fast_path_preserves_pending_ranges_and_newer_sends() {
+    let writes = CardWrites::new(vec![(0, 4)]);
+    assert_eq!(writes.take(8, 0), [(0, 4)]);
+    writes.changed(4, 8);
+    assert_eq!(writes.relay_skip(0, 8, 7), [(4, 8), (0, 4)]);
+    assert_eq!(writes.take(10, 7), [(4, 8)]);
+    assert_eq!(writes.relay_skip(0, 8, 8), [(4, 8)]);
+    assert!(writes.take(11, 10).is_empty());
+    let held = writes.state.lock().unwrap();
+    assert!(writes.lock_if_active().is_none());
+    drop(held);
+    writes.changed(8, 12);
+    assert_eq!(writes.take(12, 10), [(8, 12)]);
+}
+
+#[test]
+fn card_write_published_after_an_empty_check_is_taken_next() {
+    let writes = CardWrites::new(Vec::new());
+    std::thread::scope(|scope| {
+        let guard = writes.state.lock().unwrap();
+        let writer = scope.spawn(|| writes.changed(3, 9));
+        assert!(writes.lock_if_active().is_none());
+        drop(guard);
+        writer.join().unwrap();
+    });
+    assert_eq!(writes.take(2, 0), [(3, 9)]);
 }
 
 #[derive(Default)]
@@ -584,18 +669,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.retain(|s| s.2 > fetched);
-                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
-                ranges
-            })
-            .unwrap_or_default();
+        let ranges = shadow.card.as_ref().map(|c| c.writes.take(sent_as, fetched)).unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, joined(ranges)));
         }
@@ -3602,11 +3676,7 @@ impl Shadow {
         if from >= to {
             return;
         }
-        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        match dirty.last_mut() {
-            Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-            _ => dirty.push((from, to)),
-        }
+        card.writes.changed(from, to);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -3753,16 +3823,7 @@ impl Shadow {
         let last = last_difference(gpu, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
-        let skip: Vec<(usize, usize)> = {
-            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty
-                .iter()
-                .copied()
-                .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
-                .filter(|&(a, b)| a < at + n && b > at)
-                .collect()
-        };
+        let skip = card.writes.relay_skip(at, at + n, fetched_after);
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
@@ -4437,7 +4498,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
-        s.staging.taken(send.arena, number);
+        s.staging.taken(send.arena, 1, number);
     }
     sends
 }
