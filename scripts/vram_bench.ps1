@@ -10,6 +10,8 @@
 param(
     [switch]$RunGame,
     [switch]$CompileOnly,
+    [switch]$NoCapture,
+    [switch]$CardTimes,
     [string]$GameExe = 'C:\Users\ADMIN\Downloads\GTA6.Xbox\game_scarlett_master.exe',
     [string]$LarpExe = 'C:\Users\ADMIN\code\larp\target\release\larp.exe',
     [string]$OutDir = "$env:LOCALAPPDATA\larp\bench\latest",
@@ -100,7 +102,17 @@ public static class BenchWin32 {
     $dlssDir = Join-Path (Split-Path $LarpExe) 'dlss'
     if (Test-Path (Join-Path $dlssDir 'nvngx_dlss.dll')) { $env:LARP_DLSS_PATH = $dlssDir }
     if (-not $env:LARP_PIPELINE_WORKERS) { $env:LARP_PIPELINE_WORKERS = '4' }
-    $env:LARP_CAPTURE = $captureDir
+    if (-not $NoCapture) {
+        $env:LARP_CAPTURE = $captureDir
+    } else {
+        Remove-Item Env:LARP_CAPTURE -ErrorAction SilentlyContinue
+    }
+    if ($CardTimes) {
+        $env:LARP_CARD_TIMES = '1'
+    } else {
+        Remove-Item Env:LARP_CARD_TIMES -ErrorAction SilentlyContinue
+    }
+    if (-not $env:LARP_PIPELINE_WAIT_MS) { $env:LARP_PIPELINE_WAIT_MS = '8' }
     $env:LARP_SKIP_BINK = '1'
     $env:LARP_CONTROLS = 'auto'
     $env:LARP_INPUT_SCRIPT = $inputScript
@@ -162,7 +174,7 @@ public static class BenchWin32 {
         "$ts,$vram,$gpu,$fps,$draws,$lastBeingMade,$phase" | Out-File $csvPath -Append -Encoding utf8
         Write-Host "[$ts] phase=$phase vram=${vram}MiB gpu=${gpu}% fps=$fps draws=$draws being_made=$lastBeingMade"
 
-        if ($inGame -and $shots.Count -lt 4) {
+        if (-not $NoCapture -and $inGame -and $shots.Count -lt 4) {
             $elapsed = ((Get-Date) - $inGameAt).TotalSeconds
             if ($elapsed -ge ($shots.Count * 7 + 5)) {
                 # Trigger larp's native D3D12 backbuffer PNG capture via `now` file
@@ -185,7 +197,7 @@ public static class BenchWin32 {
             break
         }
 
-        if ($inGame -and $shots.Count -ge 4 -and ((Get-Date) - $inGameAt).TotalSeconds -ge $InGameSeconds) {
+        if ($inGame -and ($NoCapture -or $shots.Count -ge 4) -and ((Get-Date) - $inGameAt).TotalSeconds -ge $InGameSeconds) {
             break
         }
     }

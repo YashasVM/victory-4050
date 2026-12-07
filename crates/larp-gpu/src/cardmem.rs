@@ -147,11 +147,11 @@ pub(crate) fn low(budget: u64) -> bool {
     budget <= 13 << 29
 }
 
-/// Start with 42% for the title's stream pool on low budgets (~2,163 MiB on
-/// a 6 GB RTX 4050). Fixed resources, driver allocations and temporary copies
-/// share the rest.
+/// Start with 36% for the title's stream pool on low budgets (~1,854 MiB on
+/// a 6 GB RTX 4050). Keeps 100% of all 10 Series S category budgets (1,446 MiB)
+/// intact while leaving WDDM headroom below the paging cliff.
 pub(crate) fn stream_budget(budget: u64) -> Option<u64> {
-    low(budget).then_some(budget / 100 * 42)
+    low(budget).then_some(budget / 100 * 36)
 }
 
 fn effective(system: u64, asked: u64) -> Option<u64> {
@@ -419,7 +419,7 @@ mod tests {
         f.used = 5200 * MIB;
         assert_eq!(f.growth_room(), 0);
         assert_eq!(f.free_space_goal(), 132 * MIB);
-        assert_eq!(stream_budget(budget).unwrap() / MIB, 2257);
+        assert_eq!(stream_budget(budget).unwrap() / MIB, 1935);
     }
 
     #[test]

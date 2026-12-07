@@ -78,8 +78,8 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 const SMALL_BUDGET: u64 = 13 << 29; // 6.5 GiB
 const IDLE_US: u64 = 2_000_000;
-const SMALL_IDLE_US: u64 = 500_000;
-const PRESSURE_IDLE_US: u64 = 250_000;
+const SMALL_IDLE_US: u64 = 1_000_000;
+const PRESSURE_IDLE_US: u64 = 500_000;
 const NEAR_TARGET: u64 = 128 << 20;
 
 pub(crate) fn small_budget(figures: crate::cardmem::Figures) -> bool {
@@ -646,7 +646,7 @@ mod tests {
         let mut figures = Figures { budget: SMALL_BUDGET, system, used: 1 << 30 };
 
         assert!(small_budget(figures));
-        assert_eq!(idle_delay(Some(figures)), 500_000);
+        assert_eq!(idle_delay(Some(figures)), 1_000_000);
         figures.budget += 1;
         assert!(!small_budget(figures));
         assert_eq!(idle_delay(Some(figures)), 2_000_000);
@@ -658,11 +658,11 @@ mod tests {
             let mut figures = Figures { budget, system: budget, used: 0 };
             let threshold = figures.target() - NEAR_TARGET;
             figures.used = threshold - 1;
-            assert_eq!(idle_delay(Some(figures)), if small_budget(figures) { 500_000 } else { 2_000_000 });
+            assert_eq!(idle_delay(Some(figures)), if small_budget(figures) { 1_000_000 } else { 2_000_000 });
             figures.used = threshold;
-            assert_eq!(idle_delay(Some(figures)), 250_000);
+            assert_eq!(idle_delay(Some(figures)), 500_000);
             figures.used = budget + 1;
-            assert_eq!(idle_delay(Some(figures)), 250_000);
+            assert_eq!(idle_delay(Some(figures)), 500_000);
         }
     }
 
