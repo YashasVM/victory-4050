@@ -4566,13 +4566,35 @@ impl ReadSettle {
     }
 }
 
-/// With the present sent ahead ([`late`]): at least this many
-/// milliseconds between the settles made so that the sweep finds nothing
-/// in the air. Each settles every flight, with the card's work and the
-/// copy-back still to wait for: one run (3.6 frames a second) made 0.2 a
-/// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
-/// (copies of windows) that long before they are let go.
-const SWEEP_SETTLE_MS: u64 = 5000;
+/// With the present sent ahead ([`late`]), leave more time between forced
+/// settles when the card has room to keep idle host objects around.
+const SWEEP_SETTLE_MS: u64 = 5_000;
+const SWEEP_SETTLE_HEADROOM_MS: u64 = 15_000;
+
+fn sweep_settle_due(elapsed: u64, figures: impl FnOnce() -> Option<crate::cardmem::Figures>) -> bool {
+    elapsed >= SWEEP_SETTLE_HEADROOM_MS
+        || elapsed >= SWEEP_SETTLE_MS
+            && figures().is_none_or(|f| crate::heaps::card_pressure(Some(f)) || f.growth_room() <= f.reserve())
+}
+
+#[test]
+fn sweep_settles_less_often_with_card_memory_headroom() {
+    use crate::cardmem::Figures;
+    let budget = 5 << 30;
+    let roomy = Figures { budget, system: budget, used: 3 << 30 };
+    let near = Figures { used: roomy.target() - crate::heaps::HEAP, ..roomy };
+    let over = Figures { used: budget, ..roomy };
+    let large = Figures { budget: 12 << 30, system: 12 << 30, used: 0 };
+    let in_reserve = Figures { used: large.target() - large.reserve(), ..large };
+
+    assert!(!sweep_settle_due(4_999, || panic!("budget checked before the shortest interval")));
+    assert!(sweep_settle_due(5_000, || Some(near)));
+    assert!(sweep_settle_due(5_000, || Some(over)));
+    assert!(sweep_settle_due(5_000, || Some(in_reserve)));
+    assert!(sweep_settle_due(5_000, || None));
+    assert!(!sweep_settle_due(14_999, || Some(roomy)));
+    assert!(sweep_settle_due(15_000, || Some(roomy)));
+}
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -5834,8 +5856,8 @@ fn late_line(frames: f64) {
              relay's waits for fetches of card copies' pieces ended inside them (a fetch runs behind every flight \
              sent before it, so pieces come down inside their own flight where they can); \
              of the settling submissions' steps, {:.0} of {:.0} came before the first one the flights block (those \
-             could be done while waiting); settles for the sweep (at least {} ms apart): {:.2} a frame, {:.1} \
-             ms a frame",
+             could be done while waiting); settles for the sweep ({} ms with pressure or unknown budget, {} ms with \
+             headroom): {:.2} a frame, {:.1} ms a frame",
             r[0] as f64 / frames,
             r[3] as f64 / 1e3 / n,
             r[1] as f64 / n,
@@ -5845,6 +5867,7 @@ fn late_line(frames: f64) {
             r[8] as f64 / n,
             r[9] as f64 / n,
             SWEEP_SETTLE_MS,
+            SWEEP_SETTLE_HEADROOM_MS,
             r[6] as f64 / frames,
             r[7] as f64 / 1e3 / frames,
         );
@@ -9264,7 +9287,7 @@ impl Host {
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
+        } else if sweep_settle_due(now_ms().saturating_sub(SWEPT.load(Ordering::Relaxed)), crate::cardmem::figures) {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             #[cfg(feature = "diagnostics")]

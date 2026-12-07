@@ -594,12 +594,13 @@ fn release_in_place(handle: u64) {
     layer::release(handle);
 }
 
-/// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// Open a change and return the number of levels the GPU layer can keep.
+fn set_levels(handle: u64, class: Class, wanted: u32, current: u32) -> u32 {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, class.first(wanted)).map_or(current, |first| class.entries().saturating_sub(first))
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        current
     }
 }
 
@@ -805,12 +806,19 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        (handle, set_levels(handle, class, w, cur))
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
     };
+    read_in_place(t, handle, texinfo, class, held, w);
+    layer::issued(handle);
+}
+
+fn read_in_place(t: &At, handle: u64, texinfo: usize, class: Class, held: u32, w: u32) {
+    if held >= w {
+        return;
+    }
     // The layer may have the new level set on the card: then no read.
     let wants = layer::wants_reads(handle);
     // 0x1443C4962
@@ -824,34 +832,25 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         if slices == 1 {
             // 0x1443C4A7F: the new levels in one read.
             t.read_for(handle, wants, texinfo, next, 0, to, bytes);
-            layer::issued(handle);
             return;
         }
     }
-    if (held as u8) < (w as u8) {
-        let mut k = held;
-        loop {
-            k += 1;
-            let at = class.first(k);
-            // SAFETY: the title's texinfo; `tex_mip_class_level_bytes(its
-            // first dword, level entry)`.
-            let level = unsafe { t.call2(t.m.calls.level_bytes, u64::from(get::<u32>(texinfo)), u64::from(at)) } as u32;
-            if slices != 0 {
-                let part = level & 0xFFF_0000;
-                let mut from = 0u32;
-                for slice in 0..u32::from(slices) {
-                    let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
-                    // 0x1443C4B41
-                    t.read_for(handle, wants, texinfo, at, from, to, part);
-                    from = from.wrapping_add(part);
-                }
-            }
-            if k == w {
-                break;
+    for k in held + 1..=w {
+        let at = class.first(k);
+        // SAFETY: the title's texinfo; `tex_mip_class_level_bytes(its
+        // first dword, level entry)`.
+        let level = unsafe { t.call2(t.m.calls.level_bytes, u64::from(get::<u32>(texinfo)), u64::from(at)) } as u32;
+        if slices != 0 {
+            let part = level & 0xFFF_0000;
+            let mut from = 0u32;
+            for slice in 0..u32::from(slices) {
+                let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
+                // 0x1443C4B41
+                t.read_for(handle, wants, texinfo, at, from, to, part);
+                from = from.wrapping_add(part);
             }
         }
     }
-    layer::issued(handle);
 }
 
 /// `tex_mip_drop_levels_q(texinfo, entry, &counter)` 0x1443C4D90: a drop
@@ -894,7 +893,8 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
     } else {
         // 0x1443C4F6D: in place, to fewer.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
+        let held = set_levels(handle, class, w, cur);
+        read_in_place(t, handle, texinfo, class, held, w);
         layer::issued(handle);
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);

@@ -1468,6 +1468,31 @@ fn compact_lease_size_uses_aligned_savings() {
     assert_eq!(compact_lease_size(513, 1024), Some(768));
 }
 
+fn take_compact_destination<T>(name: u64, done: &mut Vec<u64>, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+    let destination = allocate()?;
+    done.push(name);
+    Some(destination)
+}
+
+#[test]
+fn compact_destination_allocation_failure_leaves_candidate_pending() {
+    let name = 7;
+    let mut wanted = BTreeSet::from([name]);
+    let mut done = Vec::new();
+
+    assert_eq!(take_compact_destination(name, &mut done, || None::<()>), None);
+    for finished in done.drain(..) {
+        wanted.remove(&finished);
+    }
+    assert!(wanted.contains(&name));
+
+    assert_eq!(take_compact_destination(name, &mut done, || Some(())), Some(()));
+    for finished in done {
+        wanted.remove(&finished);
+    }
+    assert!(wanted.is_empty());
+}
+
 /// Before taking a BLAS snapshot for a TLAS build, publish finished copies and record one
 /// more batch of ready sources on this list. The build and copy submissions are both checked
 /// against the host's completed submission number, including across queues.
@@ -1509,7 +1534,7 @@ fn record_compactions(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         }
     }
     let mut copies = Vec::new();
-    let mut attempted = Vec::new();
+    let mut done = Vec::new();
     let mut bytes = 0;
     for &name in &state.wanted {
         let Some(source) = m.get(&name) else { continue };
@@ -1520,21 +1545,22 @@ fn record_compactions(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         }
         let size = Structure::qword(slot);
         let Some(len) = compact_lease_size(size, lease.len) else {
-            attempted.push(name);
+            done.push(name);
             continue;
         };
         if !copies.is_empty() && len > BATCH_BYTES.saturating_sub(bytes) {
             continue;
         }
-        attempted.push(name);
-        let Some(destination) = Lease::take(len, SlabKind::Compacted) else { break };
+        let Some(destination) = take_compact_destination(name, &mut done, || Lease::take(len, SlabKind::Compacted)) else {
+            break;
+        };
         copies.push(CompactCopy { name, source: lease.clone(), destination: Arc::new(destination), size });
         bytes += len;
         if copies.len() == BATCH_COUNT || bytes >= BATCH_BYTES {
             break;
         }
     }
-    for name in attempted {
+    for name in done {
         state.wanted.remove(&name);
     }
     if copies.is_empty() {

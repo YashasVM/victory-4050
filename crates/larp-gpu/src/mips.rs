@@ -234,7 +234,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
-use crate::texevents::{Hosted, Shape};
+use crate::texevents::{Hosted, Maker, Shape};
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -373,6 +373,40 @@ struct Change {
     hashes: Hashes,
 }
 
+impl Change {
+    /// The new first level if this texture can be filled from the preceding
+    /// range and its own reads (or came from the store already filled).
+    fn first_after(&self, before: u32, has_texture: bool) -> Option<u32> {
+        (has_texture && (self.found || self.new.1 >= before)).then_some(self.first)
+    }
+}
+
+#[test]
+fn failed_mip_allocation_preserves_the_installed_base_for_retry() {
+    let change = |first, read_to| Change {
+        id: 0,
+        first,
+        new: (first, read_to),
+        shape: None,
+        hosted: None,
+        open: 0,
+        issued: true,
+        done: BTreeSet::new(),
+        name: None,
+        found: false,
+        found_hashes: None,
+        hashes: Hashes::new(),
+    };
+    let installed = 4;
+    let growth = change(2, installed);
+
+    assert_eq!(growth.first_after(installed, true), Some(2));
+    let before = growth.first_after(installed, false).unwrap_or(installed);
+    assert_eq!(before, 4);
+    assert_eq!(change(1, 2).first_after(before, true), None);
+    assert_eq!(change(2, before).first_after(before, true), Some(2));
+}
+
 /// A handle's record.
 struct Record {
     range: Range,
@@ -389,8 +423,8 @@ struct Record {
     shown_name: Option<Name>,
     shown_whole: bool,
     shown_hashes: Option<Arc<Hashes>>,
-    /// The first level of the last change opened.
-    target: u32,
+    /// The first level past the full range, used when no texture is installed yet.
+    mip_count: u32,
     /// Changes not complete, oldest first.
     changes: VecDeque<Change>,
     next_change: u64,
@@ -404,6 +438,18 @@ struct Record {
     /// its bytes' size; it has no changes, and shows its one texture from
     /// its hand-out on.
     loaded: Option<Box<Loading>>,
+}
+
+impl Record {
+    fn installed_first(&self) -> u32 {
+        self.shown.as_ref().map_or(self.mip_count, |(first, ..)| *first)
+    }
+
+    fn target(&self) -> u32 {
+        self.changes.iter().fold(self.installed_first(), |before, c| {
+            c.first_after(before, c.hosted.as_ref().is_some_and(|h| !h.unmade())).unwrap_or(before)
+        })
+    }
 }
 
 /// A transient buffer: the destination of one read of a handle.
@@ -589,7 +635,6 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     }
     let id = r.next_change;
     r.next_change += 1;
-    r.target = first;
     r.changes.push_back(Change {
         id,
         first,
@@ -606,16 +651,12 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
-}
-
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
     let key = crate::resource::placed_desc_key(&range.desc);
+    let mip_count = crate::texevents::handle_shape(&key, 0).map_or(0, |s| s.layout().desc.mips).max(range.first);
     if range.content.is_none() && !range.cpu_read {
         let texinfo = range.texinfo;
         premise(KEPT_UNNAMED, || format!("texinfo {texinfo:#x} handed out with no name: its textures are not kept"));
@@ -627,16 +668,15 @@ pub fn hand_out(range: &Range) -> u64 {
         shown_name: None,
         shown_whole: false,
         shown_hashes: None,
-        target: range.first,
+        mip_count,
         changes: VecDeque::new(),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, range.first, (range.first, mip_count));
         insert(m, record)
     })
 }
@@ -686,17 +726,21 @@ fn free(m: &mut Mips, handle: u64) {
 /// drop, with no read). The change is open until [`issued`]; the handle
 /// shows its levels as before until the change is complete. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
-/// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
+/// complete in the order they were opened. Returns the first title level
+/// expected from the preceding changes, so the caller can read any levels
+/// missing after an earlier allocation failure.
+pub fn set_levels(handle: u64, first: u32) -> Option<u32> {
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        let before = r.target;
+        let r = record_in(&mut m.slots, handle).ok()?;
+        let before = r.target();
         add(if first < before { GROWN } else { SHRUNK }, 1);
         open_change(&mut m.store, r, first, (first, before.max(first)));
-    });
+        Some(before)
+    })
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -795,25 +839,32 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
-    with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("issued({handle:#x})"));
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        match r.changes.iter_mut().rev().find(|c| !c.issued) {
-            Some(c) => c.issued = true,
-            None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
-        }
-        advance(&mut m.store, handle, r);
+    let ready = with_mips(|m| {
+        let r = match mip_record(m, handle) {
+            Ok(r) => r,
+            Err(kind) => {
+                premise(kind, || format!("issued({handle:#x})"));
+                return false;
+            }
+        };
+        let Some(c) = r.changes.iter_mut().rev().find(|c| !c.issued) else {
+            premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open"));
+            return false;
+        };
+        c.issued = true;
+        c.open == 0
     });
+    if ready {
+        advance(handle);
+    }
 }
 
-/// Whether a read into the handle is still to land (the title's question
-/// before it releases or drops: `tex_mip_release_ready_q`,
+/// Whether a read or an issued change is still pending (the title's
+/// question before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
-        Ok(r) => r.changes.iter().any(|c| c.open > 0),
+        Ok(r) => r.changes.iter().any(|c| c.open > 0 || c.issued),
         Err(kind) => {
             premise(kind, || format!("reads_pending({handle:#x})"));
             false
@@ -989,6 +1040,7 @@ pub fn landed(into: Destination, ok: bool) {
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
+    let mut ready = None;
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -1052,10 +1104,17 @@ pub fn landed(into: Destination, ok: bool) {
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        if c.issued && c.open == 0 {
+            ready = Some(handle);
+        }
         None
     });
-    let Some((b, work)) = complete else { return };
+    let Some((b, work)) = complete else {
+        if let Some(handle) = ready {
+            advance(handle);
+        }
+        return;
+    };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
@@ -1108,8 +1167,8 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
-    with_mips(|m| {
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+    let ready = with_mips(|m| {
+        let Ok(r) = record_in(&mut m.slots, handle) else { return false };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
             queue([upload]);
@@ -1120,12 +1179,15 @@ pub fn landed(into: Destination, ok: bool) {
         if r.range.cpu_read && r.cpu_image.is_none() {
             r.cpu_image = cpu_image_of(r, &shape);
         }
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return false };
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        c.issued && c.open == 0
     });
+    if ready {
+        advance(handle);
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1404,12 +1466,28 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
     })
 }
 
-/// Completes `r`'s changes that are complete, oldest first: each only once
-/// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) {
-    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
-        let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+/// Completes ready changes in order. Allocate outside the handles' lock so
+/// the texture allocator can trim the store under memory pressure.
+fn advance(handle: u64) {
+    loop {
+        let allocate = with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).ok()?;
+            while let Some(c) = r.changes.front().filter(|c| c.issued && c.open == 0) {
+                let before = r.installed_first();
+                let unchanged = c.first == before && c.new.0 == c.new.1;
+                if !unchanged
+                    && c.first_after(before, true).is_some()
+                    && let Some(h) = c.hosted.as_ref().filter(|h| h.made().is_none() && !h.unmade())
+                {
+                    return Some(h.clone());
+                }
+                let c = r.changes.pop_front()?;
+                complete(&mut m.store, handle, r, c);
+            }
+            None
+        });
+        let Some(hosted) = allocate else { break };
+        let _ = hosted.texture(Maker::Thread);
     }
 }
 
@@ -1421,6 +1499,9 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+    if c.first_after(r.installed_first(), c.hosted.as_ref().is_some_and(|h| h.made().is_some())).is_none() {
+        return;
+    }
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -1908,7 +1989,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         shown_name: None,
         shown_whole: false,
         shown_hashes: None,
-        target: 0,
+        mip_count: 0,
         changes: VecDeque::new(),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
