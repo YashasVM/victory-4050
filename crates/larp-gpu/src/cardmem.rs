@@ -32,7 +32,7 @@
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
-//!   slowly, so nothing here moves it; the player can ask for coarser
+//!   slowly, so the pager sizes it only at init; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
 //!   title then streams by its own level choice;
 //! - the rest is required and is never refused.
@@ -40,7 +40,7 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -114,26 +114,53 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under, leaving room for budget movement
+    /// and runtime allocations.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        let margin = if low(self.budget) { (self.budget / 24).max(64 << 20) } else { (self.budget / 16).max(256 << 20) };
+        self.budget.saturating_sub(margin)
     }
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if low(self.budget) { self.budget / 64 } else { (self.budget / 16).clamp(256 << 20, 1 << 30) }
+    }
+
+    pub(crate) fn free_space_goal(&self) -> u64 {
+        self.used.saturating_add(self.reserve()).saturating_sub(self.target())
+    }
+
+    pub(crate) fn growth_room(&self) -> u64 {
+        self.target().saturating_sub(self.used)
+    }
+
+    pub(crate) fn placement_limit(&self) -> u64 {
+        if low(self.budget) { self.budget / 100 * 35 } else { self.budget / 10 * 8 }
     }
 }
 
-/// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
-/// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
-const RESERVE_MOST: u64 = 1 << 30;
+/// A 6.5 GiB effective budget includes 6 GB cards and runs capped with
+/// `--card-budget`. The OS usually grants less than the card's capacity.
+pub(crate) fn low(budget: u64) -> bool {
+    budget <= 13 << 29
+}
+
+fn effective(system: u64, asked: u64) -> Option<u64> {
+    match (system, asked) {
+        (0, 0) => None,
+        (0, asked) => Some(asked),
+        (system, 0) => Some(system),
+        (system, asked) => Some(system.min(asked)),
+    }
+}
+
+/// The selected host adapter's effective budget, or the launch cap if the
+/// adapter supplied none. Querying it can initialize the host device.
+pub(crate) fn policy_budget() -> Option<u64> {
+    figures().map(|f| f.budget).or_else(|| effective(0, ASKED.load(Relaxed)))
+}
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -145,45 +172,46 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look() -> (Option<Figures>, u64) {
-    // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
-    };
+/// Lock the current snapshot, refreshing it on the first call of a frame
+/// or after [`HELD`] during a load. The figures and texture heap baseline
+/// share a snapshot with the copy placement counter. Does not initialize
+/// the D3D12 host if none exists yet (e.g. frame-line telemetry).
+fn look() -> MutexGuard<'static, Look> {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return l;
     }
+    let Some(host) = crate::host::host_if_initialized() else {
+        l.figures = None;
+        l.heaps = 0;
+        l.placed = 0;
+        l.at = None;
+        return l;
+    };
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = host.video_memory().and_then(|[system, used, ..]| {
+        effective(system, asked).map(|budget| Figures { budget, system, used })
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    l
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look().figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -230,28 +258,34 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
-pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+/// Current texture heap sizes and the frame's card figures with any net
+/// heap growth since that look included in the usage estimate.
+pub(crate) fn texture_memory() -> (Option<Figures>, [u64; 2]) {
+    let (figures, at_look) = {
+        let l = look();
+        (l.figures, l.heaps)
+    };
+    let heaps = crate::texheap::bytes().unwrap_or_default();
+    let figures = figures.map(|mut f| {
+        f.used = f.used.saturating_add(heaps[0].saturating_sub(at_look));
+        f
+    });
+    (figures, heaps)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// memory instead of the PC's (`crate::shadow`). Copies are made as the world
+/// loads, so the placement ceiling leaves room for its textures and targets.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    let mut l = look();
+    let Some(f) = l.figures else { return true };
+    if bytes > f.placement_limit().saturating_sub(f.used).saturating_sub(l.placed) {
+        return false;
     }
-    may
+    l.placed += bytes;
+    true
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -281,17 +315,14 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
-
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
 /// Kept textures dropped for the target, and their bytes.
 pub(crate) const KEPT_DROPPED: usize = 2;
 pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
-/// Textures placed in a heap made past the target (no room in the heaps
-/// there were), and textures larger than a heap, given one of their own.
+/// Textures for which a heap was made past the target, and textures larger
+/// than a pool's block, given a heap of their own.
 pub(crate) const PAST_TARGET: usize = 4;
 pub(crate) const OWN_HEAP: usize = 5;
 /// Streamed textures placed; those of them placed on 4 KiB, and the bytes
@@ -330,11 +361,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::texheap::blocks().map_or(String::new(), |b| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
-            mb(all.saturating_sub(pooled))
+            "; the streamed textures' heaps: {} main of {} MiB, {} small of {} MiB, {} MiB in heaps of one texture",
+            b.main_count,
+            mb(b.main_size),
+            b.small_count,
+            mb(b.small_size),
+            mb(b.own_bytes),
         )
     });
     format!(
@@ -344,7 +378,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.system == 0 || f.budget < f.system { " (--card-budget)" } else { "" },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -357,4 +391,49 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn effective_budget_uses_the_lower_nonzero_value() {
+        assert_eq!(effective(5400 * MIB, 7000 * MIB), Some(5400 * MIB));
+        assert_eq!(effective(12 << 30, 5400 * MIB), Some(5400 * MIB));
+        assert_eq!(effective(5400 * MIB, 0), Some(5400 * MIB));
+        assert_eq!(effective(0, 5400 * MIB), Some(5400 * MIB));
+        assert_eq!(effective(0, 0), None);
+    }
+
+    #[test]
+    fn low_budget_reserves_less_and_limits_card_copies_earlier() {
+        let budget = 5376 * MIB;
+        let mut f = Figures { budget, system: budget, used: 5000 * MIB };
+        assert_eq!(f.target(), 5152 * MIB);
+        assert_eq!(f.reserve(), 84 * MIB);
+        assert_eq!(f.growth_room(), 152 * MIB);
+        assert_eq!(f.free_space_goal(), 0);
+        assert_eq!(f.placement_limit() / MIB, 1881);
+        f.used = 5200 * MIB;
+        assert_eq!(f.growth_room(), 0);
+        assert_eq!(f.free_space_goal(), 132 * MIB);
+    }
+
+    #[test]
+    fn low_budget_boundary_and_large_card_policy() {
+        let threshold = 6656 * MIB;
+        assert!(low(threshold));
+        assert!(!low(threshold + 1));
+
+        let f = Figures { budget: 12 << 30, system: 12 << 30, used: 0 };
+        assert_eq!(f.target(), 11520 * MIB);
+        assert_eq!(f.reserve(), 768 * MIB);
+        assert_eq!(f.placement_limit() / MIB, 9830);
+
+        let tiny = Figures { budget: MIB, system: MIB, used: 0 };
+        assert_eq!(tiny.target(), 0);
+    }
 }

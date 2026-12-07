@@ -9972,6 +9972,15 @@ ID3D12Heap* Allocation::GetHeap() const
     }
 }
 
+size_t Allocation::GetHeapAllocationCount() const
+{
+    if (m_PackedData.GetType() != TYPE_PLACED)
+        return 1;
+    NormalBlock* const block = m_Placed.block;
+    MutexLockRead lock(block->GetBlockVector()->GetMutex(), m_Allocator->UseMutex());
+    return block->m_pMetadata->GetAllocationCount();
+}
+
 void Allocation::SetName(LPCWSTR Name)
 {
     FreeName();

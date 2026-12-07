@@ -508,6 +508,10 @@ impl Hosted {
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
+        Self::described(shape, kind)
+    }
+
+    fn described(shape: &Shape, kind: usize) -> Option<Hosted> {
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
         Some(Hosted {
             desc,
@@ -523,6 +527,16 @@ impl Hosted {
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_mip_test(shape: &Shape) -> Self {
+        Self::described(shape, MIP_HANDLE).expect("test texture description")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_mip_allocation_for_test(&self) {
+        let _ = self.made.set(None);
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,

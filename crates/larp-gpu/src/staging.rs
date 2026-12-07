@@ -6,6 +6,8 @@
 //! that took a piece of it has finished. A piece of more than
 //! [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own, which the
 //! caller retires once its copy is on a queue.
+//! Both paths allocate through `Host::upload_buffer`, which uses system
+//! memory (D3D12 `UPLOAD` heaps) for placed and committed buffers.
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
 //! objects' uploads, `crate::shadow`; the fed heap, `crate::heapfeed`): the

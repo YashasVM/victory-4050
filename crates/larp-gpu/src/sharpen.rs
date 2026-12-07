@@ -65,6 +65,9 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 pub fn ask(strength: f64) {
     let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
     ASKED.store(s.to_bits(), Relaxed);
+    if s == 0.0 {
+        clear_copy();
+    }
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -213,10 +216,26 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
+}
+
+/// Drop the cache reference. Recorded lists keep the texture until they reset.
+pub(crate) fn clear_copy() {
+    if let Some(Some(pass)) = PASS.get() {
+        *pass.copy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// DLSS may stop dispatching entirely when the upscaler changes.
+pub(crate) fn trim_idle() {
+    let last = LAST_DLSS.load(Relaxed);
+    if last != 0 && crate::frame::current().saturating_sub(last) >= 60 {
+        clear_copy();
+    }
 }
 
 impl Pass {
@@ -320,6 +339,9 @@ impl Pass {
     /// output's size and format, else a new one in the common layout.
     fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        if strength() == 0.0 {
+            return None;
+        }
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
@@ -327,6 +349,7 @@ impl Pass {
                 return Some(c.clone());
             }
         }
+        *copy = None;
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
             give_up(format!("the output is no plain 2D texture ({desc:?})"));
             return None;

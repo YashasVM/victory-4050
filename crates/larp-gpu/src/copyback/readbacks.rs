@@ -61,7 +61,7 @@ pub(crate) struct Readback {
     #[cfg(feature = "diagnostics")]
     copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
-    buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
+    buffers: Mutex<Vec<Staging>>,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
@@ -96,6 +96,21 @@ pub(crate) struct Readback {
     said: AtomicBool,
 }
 
+struct Staging {
+    buffer: ID3D12Resource,
+    bytes: u64,
+    sent: u64,
+    frame: u64,
+}
+
+const STAGING_IDLE_FRAMES: u64 = 120;
+
+impl Staging {
+    fn expired(&self, finished: u64, frame: u64) -> bool {
+        self.sent <= finished && frame.saturating_sub(self.frame) >= STAGING_IDLE_FRAMES
+    }
+}
+
 /// What a read lock found.
 #[cfg(feature = "diagnostics")]
 const FOUND: usize = 4;
@@ -115,22 +130,37 @@ impl Readback {
         let _ = shadow;
     }
 
-    /// A read-back buffer of its size that no submission in the air uses,
-    /// noted as used by `number`.
-    fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
+    /// A read-back buffer that covers the written span and whose previous
+    /// submission has landed. Cache a few buffers for frequently written objects.
+    fn buffer(&self, host: &Host, number: u64, frame: u64, bytes: usize) -> Option<ID3D12Resource> {
         const MOST: usize = 4;
+        // Match D3D12's buffer allocation granularity to reuse a slot across small writes.
+        let bytes = (bytes as u64).next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
         let finished = crate::host::finished();
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
-            b.1 = number;
-            return Some(b.0.clone());
+        if let Some(b) = buffers
+            .iter_mut()
+            .filter(|b| b.sent <= finished && b.bytes >= bytes && b.bytes <= bytes.saturating_mul(2))
+            .min_by_key(|b| b.bytes)
+        {
+            b.sent = number;
+            b.frame = frame;
+            return Some(b.buffer.clone());
         }
-        let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
-        crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
+        // The old slot has landed and doesn't fit this copy efficiently.
+        if let Some(i) = buffers.iter().position(|b| b.sent <= finished && b.bytes > bytes.saturating_mul(2)) {
+            buffers.swap_remove(i);
+        } else if buffers.len() == MOST
+            && let Some(i) = buffers.iter().position(|b| b.sent <= finished)
+        {
+            buffers.swap_remove(i);
+        }
+        let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, bytes)?;
+        crate::host::name(&buffer, || format!("readback object {:#x}, {bytes:#x} bytes of staging", self.start));
         add(BUFFERS, 1);
-        add(BUFFER_BYTES, self.len as u64);
+        add(BUFFER_BYTES, bytes);
         if buffers.len() < MOST {
-            buffers.push((buffer.clone(), number));
+            buffers.push(Staging { buffer: buffer.clone(), bytes, sent: number, frame });
         }
         Some(buffer)
     }
@@ -343,8 +373,20 @@ pub(super) struct Copy {
 
 impl Copy {
     fn bytes(&self) -> u64 {
-        self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
+        staging_bytes(&self.ranges) as u64
     }
+}
+
+/// Staging packs written ranges consecutively, omitting any gaps in the object.
+fn staging_bytes(ranges: &[(usize, usize)]) -> usize {
+    ranges.iter().map(|&(from, to)| to - from).sum()
+}
+
+#[test]
+fn readback_staging_only_sizes_written_ranges() {
+    let ranges = joined(vec![(16384, 16512), (16768, 16800), (16448, 16640)]);
+    assert_eq!(ranges, [(16384, 16640), (16768, 16800)]);
+    assert_eq!(staging_bytes(&ranges), 288);
 }
 
 /// A copy recorded behind a submission, landed once it has run.
@@ -359,9 +401,17 @@ pub(crate) struct Back {
 /// read-back buffer per object; with the check,
 /// the compares asked for at reads of objects this submission does not
 /// write.
-pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
+pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64, frame: u64) -> Vec<Copy> {
     if !ANY.load(Relaxed) {
         return Vec::new();
+    }
+    // Copyback runs behind submissions even when none of these objects are written.
+    static LAST_TRIM: AtomicU64 = AtomicU64::new(0);
+    if LAST_TRIM.fetch_update(Relaxed, Relaxed, |last| (frame.saturating_sub(last) >= 60).then_some(frame)).is_ok() {
+        let finished = crate::host::finished();
+        for rb in objects().values() {
+            rb.buffers.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| !b.expired(finished, frame));
+        }
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
@@ -389,7 +439,8 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         if !*rb.lock_alive() {
             continue;
         }
-        let Some(buffer) = rb.buffer(host, number) else {
+        let ranges = joined(ranges);
+        let Some(buffer) = rb.buffer(host, number, frame, staging_bytes(&ranges)) else {
             add(NO_BUFFER, 1);
             continue;
         };
@@ -397,7 +448,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             rb,
             shadow,
             buffer,
-            ranges: joined(ranges),
+            ranges,
             #[cfg(feature = "diagnostics")]
             verify: None,
         });
@@ -412,7 +463,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 add(VERIFY_SKIPPED, 1);
                 continue;
             };
-            let Some(buffer) = rb.buffer(host, number) else {
+            let Some(buffer) = rb.buffer(host, number, frame, rb.len) else {
                 add(VERIFY_SKIPPED, 1);
                 continue;
             };
@@ -429,13 +480,16 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
         return;
     }
     // SAFETY: an open list; the card buffers and read-back buffers are live
-    // (the copies hold them); each range lies inside both (the read-back
-    // buffer has the object's size, the card buffer at least that).
+    // (the copies hold them); each range lies within the object's card
+    // buffer and is packed into the staging buffer.
     unsafe {
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
+            let mut offset = 0;
             for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                let len = (to - from) as u64;
+                list.CopyBufferRegion(&c.buffer, offset, &c.shadow.buffer, from as u64, len);
+                offset += len;
             }
         }
     }
@@ -507,7 +561,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
+        let read = D3D12_RANGE { Begin: 0, End: staging_bytes(&c.ranges) };
         // SAFETY: our read-back buffer, written by the submission that has
         // run; the range lies inside it.
         if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
@@ -516,13 +570,15 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         rb.seq.fetch_add(1, Relaxed);
+        let mut offset = 0;
         for &(from, to) in &c.ranges {
             let at = rb.start + from;
             let len = to - from;
             crate::watch::our_write(at, len, || {
                 // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(offset) }, len);
             });
+            offset += len;
         }
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };

@@ -57,6 +57,8 @@ const _: () = assert!(COPIES <= CopyNumber::MAX as u32);
 const CELL: u64 = 4 << 20;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
+/// Two dwords per page, currently 16 MiB for the full directory.
+const DIRECTORY_BYTES: u64 = MEMORY_PAGES as u64 * 8;
 /// A buffer of pieces (`crate::pieces`) is numbered in sections of this
 /// size (a large one is one section): a raw view reaches 2^27 dwords at
 /// most, and a directory offset is 32 bits.
@@ -125,10 +127,12 @@ struct HeapRun {
     handed: u64,
 }
 
-/// A number is given back only if nothing named its copy for this many
-/// frames: lists recorded since have run by then, and none of those after
-/// reaches the copy through the directory (they find the page empty, note
-/// a fault, and it gets a number again).
+/// A number can be given back when the table is full and nothing named
+/// its copy for this many frames. A shader may still reach such a page
+/// through a pointer read on the GPU. Keep that eviction horizon under
+/// pressure: a fault reads zero or drops a store before the page is
+/// mapped again. New loose windows for the directory use system memory
+/// on small cards or under pressure.
 const IDLE_FRAMES: u64 = 8;
 
 /// Per frame: numbers given back, pages left without a copy for want of a
@@ -233,16 +237,16 @@ impl Memory {
             Some((buffer, data.cast::<u32>(), gpu))
         };
         tracing::debug!("title memory by address: a shader reads or writes through raw addresses");
-        let dwords = u64::from(MEMORY_PAGES) * 2;
+        let dwords = DIRECTORY_BYTES / 4;
         // The directory is in the card's memory where the host can map it
         // there: every access of a shader that walks a structure reads it
         // first, and the next node's address waits for the read. In the
         // PC's memory each was a trip over the bus.
-        let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
+        let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, DIRECTORY_BYTES) {
             Some((buffer, data)) => {
                 crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
                 // SAFETY: a fresh mapping of that many bytes.
-                unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
+                unsafe { std::ptr::write_bytes(data, 0, DIRECTORY_BYTES as usize) };
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
                 tracing::debug!("title memory by address: the directory is in the card's memory");
@@ -311,9 +315,9 @@ impl Memory {
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
         let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
-        let Some(shadow) = crate::shadow::find(start, 1)
+        let Some(shadow) = crate::shadow::find_numbered(start, 1)
             .filter(whole)
-            .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
+            .or_else(|| crate::shadow::find_numbered(start, PAGE).filter(whole))
         else {
             return Err("no copy holds the page");
         };

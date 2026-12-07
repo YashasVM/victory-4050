@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
     ID3D12Resource,
 };
 use windows::core::Interface;
@@ -55,7 +55,10 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    !OFF.load(Ordering::Relaxed)
+        && crate::dlssfg::asked_count() != 0
+        && crate::dlssfg::generated_each() != 0
+        && crate::dlssfg::running() != Some(crate::dlssfg::Generator::Mvfg)
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -82,10 +85,20 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: [Option<ID3D12Resource>; 4],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+
+/// The recording lists and the present's fence keep their own references.
+pub(crate) fn clear() {
+    let mut textures = lock(&HUD_TEXTURES);
+    let mut pending = lock(&HUD_PENDING);
+    let mut submitted = lock(&HUD_SUBMITTED);
+    pending.clear();
+    submitted.clear();
+    *textures = None;
+}
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -168,7 +181,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(texture, id, shown) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
@@ -183,10 +196,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
-    let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
-    drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
@@ -207,10 +216,10 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 
 /// One of the four textures the colour without the interface is copied to
 /// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
+/// still names), made on demand like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown, or all four
 /// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+fn hudless_texture(target: &ID3D12Resource, id: u64, shown: usize) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -233,30 +242,34 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     };
     let size = [desc.Width as u32, desc.Height];
     let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let mut ours = desc;
-        ours.Format = format;
-        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
-        ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+    if !wanted() {
+        return None;
     }
-    let textures = &slot.as_ref()?.textures;
+    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        *slot = Some(HudlessTextures { size, format: format.0, textures: Default::default() });
+    }
+    let textures = &mut slot.as_mut()?.textures;
     // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
+    let mut pending = lock(&HUD_PENDING);
+    pending.retain(|c| id.saturating_sub(c.id) < 16);
     let submitted = lock(&HUD_SUBMITTED);
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
     };
-    for i in 0..4 {
+    for i in 0..textures.len() {
         let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
+        let texture = &mut textures[pick];
+        if texture.as_ref().is_some_and(&busy) {
+            continue;
         }
+        if texture.is_none() {
+            let ours = D3D12_RESOURCE_DESC { Format: format, Flags: D3D12_RESOURCE_FLAG_NONE, Alignment: 0, ..desc };
+            *texture = Some(crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?);
+        }
+        let texture = texture.as_ref()?.clone();
+        pending.push(Copied { id, target: shown, texture: texture.clone() });
+        return Some(texture);
     }
     drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
@@ -269,11 +282,8 @@ pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
     }
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
+    let mut pending = lock(&HUD_PENDING);
+    let copied = pending.iter().position(|c| c.id == id).map(|i| pending.swap_remove(i));
     if let Some(copied) = copied {
         let mut submitted = lock(&HUD_SUBMITTED);
         if submitted.len() >= 8 {

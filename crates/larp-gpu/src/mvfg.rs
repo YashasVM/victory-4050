@@ -393,7 +393,7 @@ impl Context {
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
     /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<Option<[ID3D12Resource; 2]>, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -405,7 +405,7 @@ impl Context {
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
@@ -424,14 +424,18 @@ impl Context {
                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
             })
         };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
-            history.valid = false;
-        }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
-            return Err("no copies of the frame before".to_owned());
+        let ready = |current: &ID3D12Resource, previous: &Option<ID3D12Resource>, what| {
+            previous
+                .as_ref()
+                .filter(|_| fits(previous, current))
+                .cloned()
+                .map_or_else(|| make_resource(&like(current), HISTORY_REST, what), Ok)
         };
+        let depth_a = ready(f.depth, &history.depth, "the depth before")?;
+        let vectors_a = ready(f.vectors, &history.vectors, "the motion vectors before")?;
+        history.valid &= history.depth.as_ref() == Some(&depth_a) && history.vectors.as_ref() == Some(&vectors_a);
+        history.depth = Some(depth_a.clone());
+        history.vectors = Some(vectors_a.clone());
         let show_b = !history.valid || f.reset;
         let mut flags = switches();
         if f.depth_inverted {
@@ -580,7 +584,8 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
-        Ok(())
+        // A subsequent frame can replace this pair while this list is in flight.
+        Ok(Some([depth_a, vectors_a]))
     }
 }
 

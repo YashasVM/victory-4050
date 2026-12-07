@@ -84,7 +84,7 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
+    if kind == 2 && !one_queue() { COMPUTE } else { GRAPHICS }
 }
 
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
@@ -94,7 +94,7 @@ fn parse_one_queue(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim() == "1")
 }
 
-fn one() -> bool {
+pub(crate) fn one_queue() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());

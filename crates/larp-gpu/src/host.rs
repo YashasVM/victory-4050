@@ -588,6 +588,26 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) len: u64,
 }
 
+/// The piece copies are a prefix with destinations disjoint from the rest.
+fn send_copy_batch<T>(
+    copies: &[T],
+    piece_count: usize,
+    tiles: Option<u64>,
+    mut send: impl FnMut(&[T]),
+    wait_for_tiles: impl FnOnce(u64),
+) {
+    if let Some(value) = tiles {
+        let (pieces, independent) = copies.split_at(piece_count);
+        if !independent.is_empty() {
+            send(independent);
+        }
+        wait_for_tiles(value);
+        send(pieces);
+    } else {
+        send(copies);
+    }
+}
+
 #[derive(Default)]
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
@@ -886,6 +906,39 @@ mod copy_runs_tests {
             assert_eq!(copy_runs_core(batch.len(), |i| batch[i]), copy_runs_ref(&batch));
             batch.pop();
         }
+    }
+
+    #[test]
+    fn copy_batch_sends_disjoint_copies_before_pending_tiles_in_fifo_order() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Copies(Vec<&'static str>),
+            Wait(u64),
+        }
+        use Event::{Copies, Wait};
+
+        let pieces = ["piece first", "piece second"];
+        let independent = ["owned first", "owned second", "heap first", "heap second"];
+        let copies = [pieces.as_slice(), independent.as_slice()].concat();
+        let events = |copies: &[&'static str], piece_count, tiles| {
+            let events = std::cell::RefCell::new(Vec::new());
+            send_copy_batch(
+                copies,
+                piece_count,
+                tiles,
+                |batch| events.borrow_mut().push(Copies(batch.to_vec())),
+                |value| events.borrow_mut().push(Wait(value)),
+            );
+            events.into_inner()
+        };
+
+        assert_eq!(
+            events(&copies, pieces.len(), Some(7)),
+            [Copies(independent.to_vec()), Wait(7), Copies(pieces.to_vec())]
+        );
+        assert_eq!(events(&copies, pieces.len(), None), [Copies(copies.clone())]);
+        assert_eq!(events(&pieces, pieces.len(), Some(7)), [Wait(7), Copies(pieces.to_vec())]);
+        assert_eq!(events(&independent, 0, None), [Copies(independent.to_vec())]);
     }
 
     fn copy_runs_ref(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
@@ -1221,7 +1274,11 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
-    crate::shadow::let_go_idle();
+    let figures = crate::cardmem::figures();
+    if let Some(f) = figures {
+        trim_spare_scratch(f.budget);
+    }
+    crate::shadow::let_go_idle(figures);
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -3869,6 +3926,11 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_LOW_CARD: u64 = 32 << 20;
+
+fn scratch_card_cap(budget: u64) -> u64 {
+    if crate::cardmem::low(budget) { SPARE_LOW_CARD } else { SPARE_MOST }
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3914,36 +3976,73 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, bool)>,
     bytes: u64,
+    card_bytes: u64,
+    card_cap: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, card_bytes: 0, card_cap: SPARE_MOST }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
-        self.bytes -= size;
-        Some(self.kept.remove(at).0)
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
+        Some(self.remove(at).0)
     }
 
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+    fn remove(&mut self, at: usize) -> (T, u64) {
+        let (thing, size, card) = self.kept.remove(at);
+        self.bytes -= size;
+        if card {
+            self.card_bytes -= size;
+        }
+        (thing, size)
+    }
+
+    /// Keeps `thing` if its bytes fit in the spare cache.
+    fn give(&mut self, thing: T, size: u64, card: bool) -> Option<T> {
+        if self.bytes + size > SPARE_MOST || card && self.card_bytes + size > self.card_cap {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        if card {
+            self.card_bytes += size;
+        }
+        self.kept.push((thing, size, card));
         None
+    }
+
+    fn trim_card(&mut self, cap: u64) -> Vec<(T, u64)> {
+        self.card_cap = cap;
+        let mut freed = Vec::new();
+        while self.card_bytes > cap {
+            let at = self.kept.iter().position(|(_, _, card)| *card).unwrap();
+            freed.push(self.remove(at));
+        }
+        freed
     }
 }
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+fn trim_spare_scratch(budget: u64) {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let freed = spare.trim_card(scratch_card_cap(budget));
+        for (_, size) in &freed {
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(*size, Ordering::Relaxed);
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(*size, Ordering::Relaxed);
+        }
+        freed
+    };
+    drop(freed);
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -3955,6 +4054,14 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         return Some(chunk);
     }
     let (buffer, data, card) = scratch_buffer(host, size)?;
+    if card {
+        static CAP: std::sync::Once = std::sync::Once::new();
+        CAP.call_once(|| {
+            if let Some(budget) = crate::cardmem::policy_budget() {
+                trim_spare_scratch(budget);
+            }
+        });
+    }
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3979,7 +4086,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            let card = chunk.card;
+            match spare.give(chunk, size, card) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -3994,6 +4102,21 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+#[test]
+fn low_vram_scratch_cap_trims_only_spare_card_chunks() {
+    let mib = 1 << 20;
+    let mut spare = Spare::new();
+    assert_eq!(spare.give("old card", 64 * mib, true), None);
+    assert_eq!(spare.give("card", 32 * mib, true), None);
+    assert_eq!(spare.give("upload", 32 * mib, false), None);
+    assert_eq!(spare.trim_card(scratch_card_cap(6 << 30)), [("old card", 64 * mib)]);
+    assert_eq!(spare.give("extra card", mib, true), Some("extra card"));
+    assert_eq!(spare.take(32 * mib), Some("upload"));
+    assert_eq!(spare.take(32 * mib), Some("card"));
+    assert_eq!(spare.give("card again", 32 * mib, true), None);
+    assert_eq!(scratch_card_cap(8 << 30), 128 * mib);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -5274,6 +5397,17 @@ struct Touch {
 }
 
 impl Touch {
+    fn for_submission(
+        late: bool,
+        one_queue: bool,
+        runs: &[&HostList],
+        card: Option<&CardPlan>,
+        noted: &PreludeNotes,
+        from: u64,
+    ) -> Option<Box<Self>> {
+        (late && !one_queue).then(|| Box::new(Self::of(runs, card, noted, from)))
+    }
+
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
@@ -5338,6 +5472,18 @@ impl Touch {
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn single_queue_omits_cross_queue_touch_tracking() {
+    let notes = PreludeNotes { moves: vec![1], read: vec![2] };
+    assert!(Touch::for_submission(true, true, &[], None, &notes, 3).is_none());
+    assert!(Touch::for_submission(false, false, &[], None, &notes, 3).is_none());
+    let touch = Touch::for_submission(true, false, &[], None, &notes, 3).unwrap();
+    assert!(touch.textures[&1].bracket);
+    assert!(touch.fills.contains(&2));
+    assert_eq!(touch.from, 3);
 }
 
 /// What a submission and a flight of the other host queue the card may
@@ -5687,13 +5833,44 @@ impl ReadSettle {
     }
 }
 
-/// With the present sent ahead ([`late`]): at least this many
-/// milliseconds between the settles made so that the sweep finds nothing
-/// in the air. Each settles every flight, with the card's work and the
-/// copy-back still to wait for: one run (3.6 frames a second) made 0.2 a
-/// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
-/// (copies of windows) that long before they are let go.
-const SWEEP_SETTLE_MS: u64 = 5000;
+/// With the present sent ahead ([`late`]), settle for pressure, or for
+/// idle shadows after giving natural gaps more time to do the work.
+const SWEEP_SETTLE_MS: u64 = 5_000;
+const SWEEP_SETTLE_HEADROOM_MS: u64 = 15_000;
+
+fn sweep_settle_due(
+    elapsed: u64,
+    figures: impl FnOnce() -> Option<crate::cardmem::Figures>,
+    has_idle: impl FnOnce(crate::cardmem::Figures) -> bool,
+) -> bool {
+    if elapsed < SWEEP_SETTLE_MS {
+        return false;
+    }
+    let Some(f) = figures() else { return true };
+    crate::heaps::card_pressure(Some(f)) || f.growth_room() <= f.reserve()
+        || elapsed >= SWEEP_SETTLE_HEADROOM_MS && has_idle(f)
+}
+
+#[test]
+fn sweep_settles_less_often_with_card_memory_headroom() {
+    use crate::cardmem::Figures;
+    let budget = 5 << 30;
+    let roomy = Figures { budget, system: budget, used: 3 << 30 };
+    let near = Figures { used: roomy.target() - crate::heaps::HEAP, ..roomy };
+    let over = Figures { used: budget, ..roomy };
+    let large = Figures { budget: 12 << 30, system: 12 << 30, used: 0 };
+    let in_reserve = Figures { used: large.target() - large.reserve(), ..large };
+
+    let no_probe = |_| panic!("idle probe before the headroom interval or under pressure");
+    assert!(!sweep_settle_due(4_999, || panic!("budget checked before the shortest interval"), no_probe));
+    assert!(sweep_settle_due(5_000, || Some(near), no_probe));
+    assert!(sweep_settle_due(5_000, || Some(over), no_probe));
+    assert!(sweep_settle_due(5_000, || Some(in_reserve), no_probe));
+    assert!(sweep_settle_due(5_000, || None, no_probe));
+    assert!(!sweep_settle_due(14_999, || Some(roomy), no_probe));
+    assert!(!sweep_settle_due(15_000, || Some(roomy), |_| false));
+    assert!(sweep_settle_due(15_000, || Some(roomy), |_| true));
+}
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -6999,8 +7176,8 @@ fn late_line(frames: f64) {
              relay's waits for fetches of card copies' pieces ended inside them (a fetch runs behind every flight \
              sent before it, so pieces come down inside their own flight where they can); \
              of the settling submissions' steps, {:.0} of {:.0} came before the first one the flights block (those \
-             could be done while waiting); settles for the sweep (at least {} ms apart): {:.2} a frame, {:.1} \
-             ms a frame",
+             could be done while waiting); settles for the sweep ({} ms with pressure or unknown budget, {} ms with \
+             headroom and idle shadows): {:.2} a frame, {:.1} ms a frame",
             r[0] as f64 / frames,
             r[3] as f64 / 1e3 / n,
             r[1] as f64 / n,
@@ -7010,6 +7187,7 @@ fn late_line(frames: f64) {
             r[8] as f64 / n,
             r[9] as f64 / n,
             SWEEP_SETTLE_MS,
+            SWEEP_SETTLE_HEADROOM_MS,
             r[6] as f64 / frames,
             r[7] as f64 / 1e3 / frames,
         );
@@ -7403,6 +7581,17 @@ impl Host {
         DEVICE.get_or_init(|| self.device.cast().ok()).as_ref()
     }
 
+    /// Best-effort residency hint for an allocation of this device. Pass the
+    /// backing heap for a placed resource, or the resource itself if committed.
+    pub(crate) fn residency_priority(&self, allocation: &ID3D12Pageable, priority: D3D12_RESIDENCY_PRIORITY) {
+        static DEVICE: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
+        if let Some(device) = DEVICE.get_or_init(|| self.device.cast().ok()) {
+            let allocation = Some(allocation.clone());
+            // SAFETY: one live pageable object from this device and one priority.
+            let _ = unsafe { device.SetResidencyPriority(1, &allocation, &priority) };
+        }
+    }
+
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
@@ -7687,8 +7876,8 @@ impl Host {
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
-    /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
+    /// `small_send` (non-readback), and `heapfeed` copies into one batch.
+    /// If pieces need a tile-mapping wait, heap and owned-buffer copies go first.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -7709,7 +7898,6 @@ impl Host {
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -7744,7 +7932,14 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            let tiles = if pieces.is_empty() { None } else { self.pending_tile_wait() };
+            send_copy_batch(
+                &copies,
+                pieces.len(),
+                tiles,
+                |batch| self.copy_send_refs(number, batch),
+                |value| self.wait_for_tiles(value),
+            );
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -10116,15 +10311,24 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
+        if let Some(value) = self.pending_tile_wait() {
+            self.wait_for_tiles(value);
+        }
+    }
+
+    /// Under the submission lock, take the newest mapping fence value that
+    /// still needs a copy-queue wait. The caller queues the wait before any pieces.
+    fn pending_tile_wait(&self) -> Option<u64> {
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
-            return;
-        }
+        (unsafe { self.tiles_fence.GetCompletedValue() } < value).then_some(value)
+    }
+
+    fn wait_for_tiles(&self, value: u64) {
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
@@ -10858,7 +11062,7 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = if late {
+        let touch = if late && !crate::queues::one_queue() {
             let from = submitted[queue];
             if own {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
@@ -17525,6 +17729,9 @@ impl Host {
                 return None;
             }
         };
+        if pool == Pool::FedHeap {
+            self.residency_priority(&heap, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+        }
         crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;

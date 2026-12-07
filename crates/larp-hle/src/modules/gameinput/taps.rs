@@ -1,8 +1,9 @@
 //! Keep a sampled digital KB/M tap visible to one current-reading request
-//! for this pad. With an 8 ms poll, a short press and release can both
-//! precede the next title frame. Never replay taps on a later device or
-//! after a long stall; analog stick motion follows its own rules.
+//! for this pad. A short press and release can both precede the next title
+//! frame. Never replay taps on a later device or after a long stall.
 use super::PadState;
+
+pub(super) const TAP_US: u64 = 100_000;
 
 #[derive(Default)]
 pub(super) struct Taps {
@@ -31,7 +32,7 @@ impl Taps {
             let bit = 1u16 << i;
             check &= !bit;
             if rising & bit != 0 {
-                self.expires[i] = now.saturating_add(100_000);
+                self.expires[i] = now.saturating_add(TAP_US);
             } else if now >= self.expires[i] {
                 self.pending &= !bit;
             }

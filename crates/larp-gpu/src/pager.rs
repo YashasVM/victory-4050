@@ -126,9 +126,8 @@ const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
-/// The pool budget the launch asked for, in bytes; 0 for the title's own
-/// ([`install`], [`lower_budget`]).
-static ASKED: AtomicU64 = AtomicU64::new(0);
+/// The pool budget the launch asked for, in bytes ([`install`], [`lower_budget`]).
+static ASKED: OnceLock<Option<u64>> = OnceLock::new();
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -162,21 +161,13 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
-    ASKED.store(budget.unwrap_or(0), Relaxed);
+    let _ = ASKED.set(budget);
 }
 
-/// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
-/// it asks the system nothing, so on an 8 GB card the unasked-for budget
-/// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
-/// [`lower_budget`] still only ever lowers.
+/// Upstream helper kept for unit-test coverage; the 6 GB build preserves the
+/// stock Series S guest pager unless `--stream-budget` is explicitly passed so
+/// interiors and NPCs never starve.
+#[cfg_attr(not(test), allow(dead_code))]
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -192,6 +183,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
 const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
+#[cfg_attr(not(test), allow(dead_code))]
 const BUDGET_AUTO: u8 = 2;
 
 /// [`BUDGET_FROM`] in words, for the refusal line.
@@ -203,22 +195,9 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
-/// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
-///
-/// The title's budgets are constants its graphics init sets by the console
-/// it sees (`xmem_set_stream_budgets`: the pool's and one for each
-/// category), sized for a console's memory; it asks the system nothing.
-/// The card's memory the layer takes for streamed textures and buffers
-/// follows what the title streams, so a card with less memory than the
-/// console needs the title to stream less, and the budgets are the title's
-/// own means for that: its fit lowers the level caps of the lowest
-/// priority owners of a category that is over its budget, and a hand-out
-/// past the pool's is refused. Lowering the pool's alone would refuse
-/// loads without telling the fit what to thin, hence the categories.
+/// An explicit launch budget (`--stream-budget` or `options.ini`) can lower
+/// the title's pool budget. Scale the category budgets as needed so the
+/// title's streaming fit can respond before the pool refuses hand-outs.
 ///
 /// Called from [`open`]: the title's init calls the pager's init right
 /// after it has set the budgets and has read the pool's for nothing but
@@ -227,12 +206,9 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let asked = whole_pages(ASKED.get().copied().flatten().unwrap_or(0));
+    let from = BUDGET_ASKED;
+    let source = "--stream-budget";
     if asked == 0 {
         return;
     }
@@ -248,30 +224,97 @@ fn lower_budget() {
         );
         return;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    let mut raw = [0u64; CATEGORIES];
+    for (i, slot) in raw.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        *slot = unsafe { at.read_volatile() };
+    }
+    let scaled = scale_categories(&raw, asked, own);
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        c[0] = raw[i];
+        c[1] = scaled[i];
+        // SAFETY: as above.
+        unsafe { at.write_volatile(c[1]) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MiB to {} MiB ({}), its category budgets from {} MiB to {} MiB",
         own >> 20,
         asked >> 20,
         source,
         mb(0),
         mb(1)
     );
+}
+
+fn whole_pages(bytes: u64) -> u64 {
+    bytes & !(PAGE as u64 - 1)
+}
+
+fn scale_budget(bytes: u64, asked: u64, own: u64) -> u64 {
+    whole_pages((u128::from(bytes) * u128::from(asked) / u128::from(own)) as u64)
+}
+
+/// Categories up to this size (props, interiors, cutscene geometry) stay intact
+/// whenever possible so small geometry pools never starve.
+const KEEP_CATEGORY_UP_TO: u64 = 128 << 20;
+
+/// Keeps all category budgets intact when their total already fits in `asked`.
+/// Otherwise preserves small geometry/prop categories first and trims large
+/// texture categories to fit `asked`.
+fn scale_categories(raw: &[u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {
+    let total: u64 = raw.iter().copied().sum();
+    if total == 0 || total <= asked {
+        return *raw;
+    }
+    let small_total: u64 = raw.iter().copied().filter(|&b| b <= KEEP_CATEGORY_UP_TO).sum();
+    let large_total = total.saturating_sub(small_total);
+    if small_total < asked && large_total > 0 {
+        let large_room = asked - small_total;
+        return std::array::from_fn(|i| {
+            let b = raw[i];
+            if b <= KEEP_CATEGORY_UP_TO {
+                b
+            } else {
+                scale_budget(b, large_room, large_total)
+            }
+        });
+    }
+    std::array::from_fn(|i| scale_budget(raw[i], asked, own))
+}
+
+#[cfg(test)]
+#[test]
+fn manual_budget_scales_categories_in_whole_pages() {
+    let page = PAGE as u64;
+    let own = 6 << 30;
+    let asked = whole_pages((2052 << 20) + page - 1);
+    assert_eq!(asked, 2052 << 20);
+    assert_eq!(scale_budget(0, asked, own), 0);
+    assert_eq!(scale_budget(own, asked, own), asked);
+    assert_eq!(scale_budget(51 * page, asked, own), 17 * page);
+    assert_eq!(scale_budget(1 << 30, asked, own), 342 << 20);
+
+    // Series S categories sum to 1,446 MiB: must stay 100% intact under 2,163 MiB.
+    let series_s = [
+        1029 << 20, 96 << 20, 100 << 20, 80 << 20, 100 << 20,
+        16 << 20, 8 << 20, 16 << 20, 1 << 20, 0,
+    ];
+    assert_eq!(scale_categories(&series_s, 2163 << 20, 3977 << 20), series_s);
+
+    // Tight manual budget (1,000 MiB): small prop/interior categories stay intact,
+    // only the 1,029 MiB large category is trimmed to 583 MiB.
+    let tight = scale_categories(&series_s, 1000 << 20, 3977 << 20);
+    assert_eq!(tight[1..], series_s[1..]);
+    assert_eq!(tight[0], (1000 - 417) << 20);
 }
 
 /// The arena `[base, base + len)` was reserved (in place of

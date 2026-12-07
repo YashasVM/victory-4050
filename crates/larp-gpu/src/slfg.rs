@@ -123,6 +123,7 @@ struct Sl {
     _library: Library,
     init: abi::SlInit,
     is_feature_supported: abi::SlIsFeatureSupported,
+    free_resources: unsafe extern "C" fn(u32, *const abi::ViewportHandle) -> i32,
     set_tag_for_frame: abi::SlSetTagForFrame,
     get_feature_requirements: abi::SlGetFeatureRequirements,
     get_feature_version: abi::SlGetFeatureVersion,
@@ -514,6 +515,7 @@ fn load(path: &Path) -> Result<Sl, String> {
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
+        free_resources: get!(c"slFreeResources", unsafe extern "C" fn(u32, *const abi::ViewportHandle) -> i32),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
         get_feature_version: get!(c"slGetFeatureVersion", abi::SlGetFeatureVersion),
@@ -715,12 +717,44 @@ struct State {
     generated: u32,
     /// The most the card generates natively, as DLSS-G reported (0 not asked yet).
     native_most: u32,
+    /// The last off transition suspended DLSS-G for missing inputs.
+    suspended: bool,
     /// The most the card generates, within DLSS-G and MFG unlocker limits (0 not asked yet).
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
+    inputs_done: Option<(ID3D12Fence, u64)>,
+    retiring: Vec<RetiringInputs>,
+}
+
+struct RetiringInputs {
+    done: (ID3D12Fence, u64),
+    _inputs: Vec<Box<dyn std::any::Any + Send>>,
+}
+
+impl State {
+    fn retire_inputs(&mut self) {
+        if self.kept.is_empty() {
+            return;
+        }
+        let done = match self.inputs_done.take() {
+            Some(done) => done,
+            None => {
+                let (Some(host), Some(proxies)) = (crate::host::host(), PROXIES.get()) else { return };
+                // SAFETY: the default D3D12 queue mode orders presents and input use on this queue.
+                unsafe {
+                    let Ok(fence) = host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return };
+                    if proxies.queue.Signal(&fence, 1).is_err() {
+                        return;
+                    }
+                    (fence, 1)
+                }
+            }
+        };
+        self.retiring.push(RetiringInputs { done, _inputs: std::mem::take(&mut self.kept) });
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -740,6 +774,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    crate::sharpen::trim_idle();
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -749,11 +784,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(sl, functions, state, false, wanted, size);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        switch(sl, functions, state, false, wanted, size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -795,7 +831,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             code == 0
         }
         None => {
-            if state.on {
+            if state.on || !state.kept.is_empty() {
                 // No upscaling this frame (a menu, a load): what was tagged
                 // may no longer hold what it did.
                 let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
@@ -813,10 +849,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(sl, functions, state, tagged, wanted, size);
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+fn switch(sl: &Sl, functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
@@ -841,7 +877,20 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
+    if wanted == 0 && state.suspended {
+        // SAFETY: no EvaluateFeature lists use this viewport. The present path
+        // owns the state and has already switched frame generation off.
+        let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS_G, &viewport) };
+        if code == abi::RESULT_OK {
+            state.suspended = false;
+        } else {
+            once!(warn, code, "Streamline: could not free suspended DLSS-G resources");
+        }
+    }
     if on == state.on && generated == state.generated {
+        if wanted == 0 {
+            state.retire_inputs();
+        }
         return;
     }
     if on {
@@ -850,7 +899,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let try_set = |enable: bool, gen_count: u32| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        if wanted != 0 {
+            options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        }
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
@@ -867,6 +918,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         state.on = on;
         state.generated = generated;
+        state.suspended = !on && wanted != 0;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -877,6 +929,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         if !on {
             FG_PER.store(1, Relaxed);
+        }
+        if wanted == 0 {
+            state.retire_inputs();
         }
         return;
     }
@@ -902,6 +957,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                state.suspended = false;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -922,16 +978,26 @@ pub(crate) fn after_present() {
         return;
     }
     let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = state.as_mut() else { return };
+    // SAFETY: each fence value follows the last use of the textures it holds.
+    active.retiring.retain(|r| unsafe { r.done.0.GetCompletedValue() } < r.done.1);
+    if !active.on {
         return;
     }
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    active.inputs_done = None;
     if code != 0 {
         return;
+    }
+    // SAFETY: DLSS-G returns a borrowed ID3D12Fence on D3D12.
+    if state.last_present_inputs_processing_completion_fence_value != 0
+        && let Some(fence) = unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }
+    {
+        active.inputs_done = Some((fence.clone(), state.last_present_inputs_processing_completion_fence_value));
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -950,16 +1016,10 @@ pub(crate) fn resizing() {
     if !live() {
         return;
     }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        FG_PER.store(1, Relaxed);
+    if let Some(s) = state.as_mut() {
+        switch(sl, functions, s, false, 0, [0, 0]);
     }
 }
 
