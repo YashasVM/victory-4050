@@ -16,7 +16,8 @@ param(
     [string]$LarpExe = 'C:\Users\ADMIN\code\larp\target\release\larp.exe',
     [string]$OutDir = "$env:LOCALAPPDATA\larp\bench\latest",
     [int]$TimeoutSeconds = 360,
-    [int]$InGameSeconds = 35
+    [int]$InGameSeconds = 35,
+    [int]$StreamBudgetMb = 0
 )
 
 $ErrorActionPreference = 'Continue'
@@ -84,12 +85,18 @@ public static class BenchWin32 {
 "@
 
     $inputScript = Join-Path $OutDir 'input_script.txt'
-    $steps = @("# Auto-press A to enter gameplay, hold A to skip opening cutscene, then walk & pan")
-    for ($t = 15; $t -le 180; $t += 12) { $steps += "${t}s press A 250" }
-    for ($t = 185; $t -le $TimeoutSeconds; $t += 10) {
-        $steps += "${t}s press A 1800"
-        $steps += "$($t + 3)s stick l 0 0.7"
-        $steps += "$($t + 6)s stick l 0 0"
+    $steps = @("# Auto-press A to enter gameplay, then move (WASD/stick) and pan camera continuously")
+    for ($t = 15; $t -le 175; $t += 12) { $steps += "${t}s press A 250" }
+    for ($t = 180; $t -le $TimeoutSeconds; $t += 12) {
+        $steps += "${t}s stick l 0 0.85"
+        $steps += "$($t + 1)s stick r 0.35 0"
+        $steps += "$($t + 3)s stick l 0.65 0.65"
+        $steps += "$($t + 4)s stick r -0.35 0"
+        $steps += "$($t + 6)s stick l -0.65 0.65"
+        $steps += "$($t + 7)s stick r 0.25 0"
+        $steps += "$($t + 9)s stick l 0 -0.7"
+        $steps += "$($t + 11)s stick r 0 0"
+        $steps += "$($t + 11)s stick l 0 0"
     }
     $steps | Out-File -FilePath $inputScript -Encoding ascii
 
@@ -125,8 +132,10 @@ public static class BenchWin32 {
     $env:LARP_DISPLAY_MODE = 'windowed'
     Remove-Item Env:LARP_D3D12_DRED -ErrorAction SilentlyContinue
 
+    $argList = @('run', $GameExe, '--console', 'series-s', '--execute')
+    if ($StreamBudgetMb -gt 0) { $argList += @('--stream-budget', "$StreamBudgetMb") }
     $proc = Start-Process -FilePath $LarpExe `
-        -ArgumentList @('run', $GameExe, '--console', 'series-s', '--execute') `
+        -ArgumentList $argList `
         -RedirectStandardOutput $logPath `
         -RedirectStandardError $errPath `
         -PassThru
