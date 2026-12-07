@@ -9,6 +9,10 @@
 //! and finds the slot changed.
 
 use std::sync::Mutex;
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -121,22 +125,98 @@ pub(crate) struct HostHeap {
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
     shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
-    /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
-    /// views skip locking `buffers` and `changed`.
-    is_buffer: Box<[std::sync::atomic::AtomicU64]>,
-    /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    buffer_slots: BufferSlots,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+struct BufferSlots {
+    /// Title slots holding buffer views. A draw makes their host copies on first use.
+    is_buffer: Box<[AtomicU64]>,
+    /// Slots that held a buffer view before or after a write, awaiting the heap pass.
+    changed: Box<[AtomicU64]>,
+}
+
+impl BufferSlots {
+    fn new(count: u32) -> Self {
+        let words = (count as usize).div_ceil(64);
+        let empty = || (0..words).map(|_| AtomicU64::new(0)).collect();
+        Self { is_buffer: empty(), changed: empty() }
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        self.is_buffer
+            .get(index as usize / 64)
+            .is_some_and(|word| word.load(Acquire) & (1 << (index % 64)) != 0)
+    }
+
+    /// Called under the slot's made stripe, after writing its stride.
+    fn record(&self, index: u32, is_buffer: bool) {
+        let word = index as usize / 64;
+        let bit = 1 << (index % 64);
+        let membership = &self.is_buffer[word];
+        let was_buffer = membership.load(Relaxed) & bit != 0;
+        match (was_buffer, is_buffer) {
+            (false, true) => {
+                membership.fetch_or(bit, Release);
+            }
+            (true, false) => {
+                membership.fetch_and(!bit, Release);
+            }
+            _ => {}
+        }
+        if was_buffer || is_buffer {
+            self.changed[word].fetch_or(bit, Release);
+        }
+    }
+
+    /// The title cleared the record. The heap pass clears membership when it mirrors
+    /// the empty slot, so the free only needs to publish the dirty bit.
+    fn mark_freed(&self, index: u32) -> bool {
+        if !self.contains(index) {
+            return false;
+        }
+        self.changed[index as usize / 64].fetch_or(1 << (index % 64), Release);
+        true
+    }
+
+    fn slots_from(&self, from: u32) -> impl Iterator<Item = u32> + '_ {
+        let first_word = from as usize / 64;
+        self.is_buffer.iter().enumerate().skip(first_word).flat_map(move |(word, bits)| {
+            let mut bits = bits.load(Acquire);
+            if word == first_word {
+                bits &= u64::MAX << (from % 64);
+            }
+            slots_in_word(word, bits)
+        })
+    }
+
+    fn drain_changes(&self) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for (word, bits) in self.changed.iter().enumerate() {
+            // Skip clean words without taking cache-line ownership.
+            if bits.load(Relaxed) != 0 {
+                // Each publication is a release RMW, even when its bit was already set.
+                // The swap acquires those writes and leaves later publications for the next pass.
+                slots.extend(slots_in_word(word, bits.swap(0, Acquire)));
+            }
+        }
+        slots
+    }
+}
+
+fn slots_in_word(word: usize, mut bits: u64) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let index = (word * 64) as u32 + bits.trailing_zeros();
+        bits &= bits - 1;
+        Some(index)
+    })
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -560,11 +640,7 @@ impl HostHeap {
             },
             strides,
             shifts,
-            buffers: Mutex::default(),
-            is_buffer: (0..(count as usize).div_ceil(64))
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            changed: Mutex::default(),
+            buffer_slots: BufferSlots::new(if sampler { 0 } else { count }),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1270,36 +1346,36 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        self.buffer_slots.slots_from(0).collect()
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.range(from..).take(most).copied().collect()
+        self.buffer_slots.slots_from(from).take(most).collect()
     }
 
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
-        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.buffer_slots.is_buffer.iter().map(|word| word.load(Acquire).count_ones() as usize).sum()
     }
 
     /// The title slots whose buffer view was written, or went, since the
-    /// last call.
+    /// last call. Each word is drained separately, so a write racing this
+    /// call may be returned here or on the next call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        self.buffer_slots.drain_changes()
     }
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        self.buffer_slots.changed
+            .get(index as usize / 64)
+            .is_some_and(|word| word.load(Relaxed) & (1 << (index % 64)) != 0)
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -1310,9 +1386,8 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        if self.buffer_slots.mark_freed(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
     }
 
@@ -1357,36 +1432,7 @@ impl HostHeap {
                 unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
             }
         }
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        if opt
-            && stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
-        {
-            return;
-        }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-            }
-            buffers.insert(index);
-            true
-        } else {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
-            }
-            buffers.remove(&index)
-        };
-        if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
-        }
+        self.buffer_slots.record(index, stride.is_some());
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -1727,7 +1773,7 @@ impl HostHeap {
             if prev_made != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let buffer = self.buffer_slots.contains(index);
                     let was = prev_made;
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -4186,6 +4232,131 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_slot_writes_coalesce_and_replacements_are_dirty() {
+        let slots = BufferSlots::new(130);
+        slots.record(63, true);
+        slots.record(64, true);
+        slots.record(129, true);
+        slots.record(63, true);
+        slots.record(128, false);
+        assert_eq!(slots.drain_changes(), [63, 64, 129]);
+        assert!(slots.drain_changes().is_empty());
+        assert_eq!(slots.slots_from(0).collect::<Vec<_>>(), [63, 64, 129]);
+        assert_eq!(slots.slots_from(65).collect::<Vec<_>>(), [129]);
+        assert!(slots.slots_from(130).next().is_none());
+
+        slots.record(63, true);
+        slots.record(64, false);
+        assert_eq!(slots.drain_changes(), [63, 64]);
+        assert_eq!(slots.slots_from(0).collect::<Vec<_>>(), [63, 129]);
+        slots.record(64, false);
+        assert!(slots.drain_changes().is_empty());
+        slots.record(64, true);
+        assert_eq!(slots.drain_changes(), [64]);
+        assert!(slots.contains(64));
+    }
+
+    #[test]
+    fn freeing_a_buffer_slot_marks_it_dirty_until_the_pass_can_clear_it() {
+        let slots = BufferSlots::new(65);
+        slots.record(64, true);
+        assert_eq!(slots.drain_changes(), [64]);
+        assert!(!slots.mark_freed(63));
+        assert!(!slots.mark_freed(65));
+        assert!(!slots.mark_freed(u32::MAX));
+        assert!(slots.mark_freed(64));
+        assert!(slots.mark_freed(64));
+        assert!(slots.contains(64));
+        assert_eq!(slots.drain_changes(), [64]);
+
+        // The pass mirrors the empty record, then receives one more change
+        // from clearing membership. Further passes leave the slot clean.
+        slots.record(64, false);
+        assert!(!slots.contains(64));
+        assert_eq!(slots.drain_changes(), [64]);
+        assert!(!slots.mark_freed(64));
+        slots.record(64, false);
+        assert!(slots.drain_changes().is_empty());
+
+        // Reusing the slot before the pass still leaves the new view dirty.
+        slots.record(64, true);
+        assert!(slots.mark_freed(64));
+        slots.record(64, true);
+        assert_eq!(slots.drain_changes(), [64]);
+        assert!(slots.contains(64));
+    }
+
+    #[test]
+    fn concurrent_buffer_slot_writes_and_drains_keep_every_published_slot() {
+        const WRITERS: u64 = 8;
+        const ROUNDS: u64 = 64;
+        const COUNT: usize = 130;
+        let slots = BufferSlots::new(COUNT as u32);
+        let start = std::sync::Barrier::new(WRITERS as usize + 1);
+        let payload: Vec<_> = (0..COUNT).map(|_| AtomicU64::new(0)).collect();
+        let finished = AtomicU64::new(0);
+
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS as usize {
+                let (slots, start, payload, finished) = (&slots, &start, &payload, &finished);
+                scope.spawn(move || {
+                    for round in 1..=ROUNDS {
+                        start.wait();
+                        for index in (writer..COUNT).step_by(WRITERS as usize) {
+                            payload[index].store(round, Relaxed);
+                            match round % 4 {
+                                0 => slots.record(index as u32, false),
+                                3 => {
+                                    slots.mark_freed(index as u32);
+                                }
+                                _ => slots.record(index as u32, true),
+                            }
+                        }
+                        finished.fetch_add(1, Release);
+                    }
+                });
+            }
+            // Check every round before allowing more writes to the same slots.
+            // Collect failures until all writers are past the barrier.
+            let mut all_seen = true;
+            let mut all_visible = true;
+            let mut membership_correct = true;
+            for round in 1..=ROUNDS {
+                let mut seen = [false; COUNT];
+                let mut drain = || {
+                    for index in slots.drain_changes() {
+                        let index = index as usize;
+                        if let Some(was_seen) = seen.get_mut(index) {
+                            all_visible &= payload[index].load(Relaxed) == round;
+                            all_seen &= !*was_seen;
+                            *was_seen = true;
+                        } else {
+                            all_seen = false;
+                        }
+                    }
+                };
+                start.wait();
+                loop {
+                    drain();
+                    if finished.load(Acquire) == round * WRITERS {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                drain();
+                all_seen &= seen.into_iter().all(|seen| seen);
+                let expected = if round % 4 == 0 { 0 } else { COUNT };
+                membership_correct &= slots.slots_from(0).count() == expected;
+            }
+            assert!(all_seen, "each publication must be drained once per round");
+            assert!(all_visible, "draining a slot must acquire its published payload");
+            assert!(membership_correct, "updates must preserve neighboring membership bits");
+        });
+
+        assert!(slots.drain_changes().is_empty());
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
