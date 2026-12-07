@@ -25,15 +25,16 @@ fn linear(n: usize, info: &impl Fn(usize) -> Info) -> bool {
     n != 0
 }
 
-pub(super) fn prepare(
-    n: usize,
-    info: impl Fn(usize) -> Info,
-    fallback: impl FnOnce() -> Vec<Vec<usize>>,
+pub(super) fn prepare<T>(
+    copies: &mut [T],
+    info: impl Fn(&T) -> Info,
+    fallback: impl FnOnce(&mut [T]) -> Vec<Vec<usize>>,
 ) -> Runs {
-    if linear(n, &info) {
+    let n = copies.len();
+    if linear(n, &|i| info(&copies[i])) {
         Runs::Direct(n)
     } else {
-        Runs::Indexed(fallback())
+        Runs::Indexed(fallback(copies))
     }
 }
 
@@ -64,7 +65,7 @@ fn emit(
     batch: bool,
     copy: impl FnMut(usize, u64),
 ) {
-    if batch && run.len() > 2 {
+    if batch && run.len() > 1 {
         run.sort_unstable_by_key(|&i| {
             let c = info(i);
             (c.0, c.1, c.2)
@@ -111,12 +112,22 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reversed_two_copy_run_merges_contiguous_bytes() {
+        let copies = [(1, 1, 4, 12, 4, 0), (1, 1, 0, 8, 4, 0)];
+        assert_eq!(sequence(&copies, true, true), [vec![(1, 8)]]);
+        assert_eq!(sequence(&copies, true, false), [vec![(0, 4), (1, 4)]]);
+    }
+
     fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
-        let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
+        let fallback = |v: &mut [Info]| {
+            super::super::copy_runs_core(v, |c| (c.0, c.2, c.4), |_| false, |_, _, _| unreachable!())
+        };
+        let mut input = v.to_vec();
         let mut p = if fast {
-            prepare(v.len(), |i| v[i], fallback)
+            prepare(&mut input, |c| *c, fallback)
         } else {
-            Runs::Indexed(fallback())
+            Runs::Indexed(fallback(&mut input))
         };
         (0..p.len())
             .map(|k| {
@@ -148,7 +159,7 @@ mod tests {
             v[1] = bad;
             assert!(!linear(v.len(), &|i| v[i]));
         }
-        assert_eq!(prepare(0, |_| unreachable!(), Vec::new).len(), 0);
+        assert_eq!(prepare(&mut [] as &mut [Info], |c| *c, |_| Vec::new()).len(), 0);
     }
 
     #[test]

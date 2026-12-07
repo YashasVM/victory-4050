@@ -588,16 +588,24 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) len: u64,
 }
 
+impl CopyRef<'_> {
+    fn trim_to(&mut self, at: u64, end: u64) {
+        self.offset += at - self.at;
+        self.at = at;
+        self.len = end - at;
+    }
+}
+
 /// The piece copies are a prefix with destinations disjoint from the rest.
 fn send_copy_batch<T>(
-    copies: &[T],
+    copies: &mut [T],
     piece_count: usize,
     tiles: Option<u64>,
-    mut send: impl FnMut(&[T]),
+    mut send: impl FnMut(&mut [T]),
     wait_for_tiles: impl FnOnce(u64),
 ) {
     if let Some(value) = tiles {
-        let (pieces, independent) = copies.split_at(piece_count);
+        let (pieces, independent) = copies.split_at_mut(piece_count);
         if !independent.is_empty() {
             send(independent);
         }
@@ -612,9 +620,19 @@ fn send_copy_batch<T>(
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
 impl Spans {
-    /// Whether one range holds all of `[from, to)`.
-    fn covers(&self, from: u64, to: u64) -> bool {
-        self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
+    /// The remaining bounds after removing covered edges, or no bytes.
+    fn uncovered(&self, from: u64, to: u64, trim_edges: bool) -> Option<(u64, u64)> {
+        let left = self.0.range(..=from).next_back().map(|(_, &end)| end);
+        if left.is_some_and(|end| end >= to) {
+            return None;
+        }
+        if !trim_edges {
+            return Some((from, to));
+        }
+        let right = self.0.range(..to).next_back().map_or(to, |(&start, &end)| {
+            if end >= to { start } else { to }
+        });
+        Some((from.max(left.unwrap_or(from)), right))
     }
 
     /// Whether a range shares a byte with `[from, to)`.
@@ -646,13 +664,16 @@ mod copy_stream;
 /// queue's runs: indices into `copies`, in order. The same bytes are the
 /// same offsets of the same buffer (the destinations are buffers of their
 /// own: no two alias). A copy all of whose bytes later copies write is left
-/// out (those hold later bytes); a copy that writes a byte an earlier copy
-/// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
-    copy_runs_core(copies.len(), |i| {
-        let c = &copies[i];
-        (c.to.as_raw() as usize, c.at, c.len)
-    })
+/// out (those hold later bytes). Overwritten edges of heap copies can also
+/// be removed without splitting them. A copy that still shares a byte with
+/// an earlier copy in the run starts the next run.
+fn copy_runs(copies: &mut [CopyRef<'_>], trim_heap: bool) -> Vec<Vec<usize>> {
+    copy_runs_core(
+        copies,
+        |c| (c.to.as_raw() as usize, c.at, c.len),
+        |c| trim_heap && matches!(c.class, CopyClass::Heap),
+        CopyRef::trim_to,
+    )
 }
 
 #[derive(Default)]
@@ -688,7 +709,13 @@ fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
     true
 }
 
-fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
+fn copy_runs_core<T>(
+    copies: &mut [T],
+    get: impl Fn(&T) -> (usize, u64, u64),
+    can_trim: impl Fn(&T) -> bool,
+    trim: impl Fn(&mut T, u64, u64),
+) -> Vec<Vec<usize>> {
+    let n = copies.len();
     if n == 0 {
         return Vec::new();
     }
@@ -719,8 +746,8 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             items.reserve(n - items.capacity());
         }
         let mut any_zero = false;
-        for i in 0..n {
-            let (to, at, len) = get(i);
+        for (i, copy) in copies.iter().enumerate() {
+            let (to, at, len) = get(copy);
             if len == 0 {
                 any_zero = true;
             }
@@ -769,6 +796,12 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     state[a.3 as usize] = 0;
                     kept_count -= 1;
                     // `b` is now alone in this component; stays `1` (disjoint).
+                } else if a.2 != u64::MAX
+                    && can_trim(&copies[a.3 as usize])
+                    && (b.1 <= a.1 || b.2 >= a.2)
+                {
+                    let (from, to) = if b.1 <= a.1 { (b.2, a.2) } else { (a.1, b.1) };
+                    trim(&mut copies[a.3 as usize], from, to);
                 } else {
                     state[a.3 as usize] = 2;
                     state[b.3 as usize] = 2;
@@ -796,7 +829,12 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 let mut survivors = 0usize;
                 let mut last_survivor = 0usize;
                 for &(_, at, end_at, idx) in cluster.iter() {
-                    if !cluster_spans.covers(at, end_at) {
+                    let copy = &mut copies[idx as usize];
+                    let trim_edges = at < end_at && end_at != u64::MAX && can_trim(copy);
+                    if let Some((from, to)) = cluster_spans.uncovered(at, end_at, trim_edges) {
+                        if (from, to) != (at, end_at) {
+                            trim(copy, from, to);
+                        }
                         cluster_spans.add(at, end_at, scratch);
                         survivors += 1;
                         last_survivor = idx as usize;
@@ -854,7 +892,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 runs.last_mut().unwrap().push(i);
                 continue;
             }
-            let (to, at, len) = get(i);
+            let (to, at, len) = get(&copies[i]);
             let end_at = at + len;
             let conflict = runs.is_empty()
                 || run_map
@@ -889,13 +927,82 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 mod copy_runs_tests {
     use super::*;
 
+    fn untrimmed_runs(batch: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+        copy_runs_core(&mut batch.to_vec(), |c| *c, |_| false, |_, _, _| unreachable!())
+    }
+
+    #[test]
+    fn trimming_heap_copy_edges_preserves_last_writer_and_source_offsets() {
+        // Trim both edges of the first copy, then drop a write covered by two
+        // later adjacent writes. The remaining copies all fit in one run.
+        assert_eq!(
+            check_trimmed(&[(0, 3, 10), (0, 13, 5), (0, 2, 5), (0, 11, 3), (0, 14, 6), (0, 18, 3)]),
+            [vec![0, 2, 3, 4, 5]]
+        );
+        // A middle overwrite still needs ordered runs. Two-copy overlaps
+        // can trim either edge without allocating an interval map.
+        assert_eq!(check_trimmed(&[(0, 0, 16), (0, 7, 3)]), [vec![0], vec![1]]);
+        assert_eq!(check_trimmed(&[(0, 3, 12), (0, 1, 6)]), [vec![0, 1]]);
+        assert_eq!(check_trimmed(&[(0, 3, 12), (0, 9, 7)]), [vec![0, 1]]);
+
+        let mut seed = 0x1932_1ae3_27a7_f517u64;
+        for trial in 0..1000 {
+            let batch: Vec<_> = (0..trial % 73)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    ((seed >> 60) as usize % 2, (seed >> 32) % 48, 1 + (seed >> 16) % 16)
+                })
+                .collect();
+            check_trimmed(&batch);
+        }
+
+        fn check_trimmed(batch: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+            let mut expected = [[None; 64]; 2];
+            let mut copies: Vec<_> = batch
+                .iter()
+                .enumerate()
+                .map(|(i, &(dst, at, len))| {
+                    let offset = i as u64 * 32;
+                    for byte in 0..len {
+                        expected[dst][(at + byte) as usize] = Some(offset + byte);
+                    }
+                    (dst, at, len, offset)
+                })
+                .collect();
+            let runs = copy_runs_core(
+                &mut copies,
+                |c| (c.0, c.1, c.2),
+                |_| true,
+                |c, at, end| {
+                    c.3 += at - c.1;
+                    c.1 = at;
+                    c.2 = end - at;
+                },
+            );
+            let mut actual = [[None; 64]; 2];
+            for run in &runs {
+                let mut written = [[false; 64]; 2];
+                for &i in run {
+                    let (dst, at, len, offset) = copies[i];
+                    for byte in 0..len {
+                        let pos = (at + byte) as usize;
+                        assert!(!std::mem::replace(&mut written[dst][pos], true));
+                        actual[dst][pos] = Some(offset + byte);
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "batch={batch:?}, copies={copies:?}, runs={runs:?}");
+            runs
+        }
+    }
+
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
         let mut batch = Vec::new();
         for _ in 0..32 {
             batch.extend([(1, 12, 7), (2, 12, 7), (1, 19, 7)]);
         }
-        let runs = copy_runs_core(batch.len(), |i| batch[i]);
+        let runs = untrimmed_runs(&batch);
         assert_eq!(runs, vec![vec![93, 94, 95]]);
         assert_eq!(runs, copy_runs_ref(&batch));
 
@@ -903,7 +1010,7 @@ mod copy_runs_tests {
         // an empty span must retain the general planner's semantics.
         for tail in [(1, 12, 5), (1, 18, 3), (1, 19, 0)] {
             batch.push(tail);
-            assert_eq!(copy_runs_core(batch.len(), |i| batch[i]), copy_runs_ref(&batch));
+            assert_eq!(untrimmed_runs(&batch), copy_runs_ref(&batch));
             batch.pop();
         }
     }
@@ -923,7 +1030,7 @@ mod copy_runs_tests {
         let events = |copies: &[&'static str], piece_count, tiles| {
             let events = std::cell::RefCell::new(Vec::new());
             send_copy_batch(
-                copies,
+                &mut copies.to_vec(),
                 piece_count,
                 tiles,
                 |batch| events.borrow_mut().push(Copies(batch.to_vec())),
@@ -953,7 +1060,7 @@ mod copy_runs_tests {
         let mut scratch = Vec::new();
         for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
             let later = later.entry(to).or_default();
-            if !later.covers(at, at + len) {
+            if !later.0.range(..=at).next_back().is_some_and(|(_, &end)| end >= at + len) {
                 kept[i] = true;
                 later.add(at, at + len, &mut scratch);
             }
@@ -981,7 +1088,7 @@ mod copy_runs_tests {
                 .map(|(i, &(id, at, len))| (id, at, at.saturating_add(len), i as u32))
                 .collect();
             assert_eq!(ordered_copies(&items), ordered);
-            assert_eq!(copy_runs_core(batch.len(), |i| batch[i]), copy_runs_ref(batch));
+            assert_eq!(untrimmed_runs(batch), copy_runs_ref(batch));
         };
         check(&batch, true);
         for tail in [(0, 63, 4), (0, 0, 4), (8, 64, 4), (0, 64, 0)] {
@@ -1013,7 +1120,7 @@ mod copy_runs_tests {
         ];
         for case in &fixed {
             let expected = copy_runs_ref(case);
-            let actual = copy_runs_core(case.len(), |i| case[i]);
+            let actual = untrimmed_runs(case);
             assert_eq!(actual, expected, "fixed case failed: {case:?}");
         }
         for _ in 0..2000 {
@@ -1028,7 +1135,7 @@ mod copy_runs_tests {
                 case.push((to, at, len));
             }
             let expected = copy_runs_ref(&case);
-            let actual = copy_runs_core(case.len(), |i| case[i]);
+            let actual = untrimmed_runs(&case);
             assert_eq!(actual, expected, "fuzz case failed: {case:?}");
         }
     }
@@ -7964,7 +8071,7 @@ impl Host {
             }
             let tiles = if pieces.is_empty() { None } else { self.pending_tile_wait() };
             send_copy_batch(
-                &copies,
+                &mut copies,
                 pieces.len(),
                 tiles,
                 |batch| self.copy_send_refs(number, batch),
@@ -8158,11 +8265,9 @@ impl Host {
 
     /// Ahead of submission `number`'s lists, under the submission lock:
     /// `copies` go to the copy queue in the order given, which is the order
-    /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
-    /// later ones write is left out; each run is a list of its own and an
-    /// `ExecuteCommandLists` call of its own, in order, its copies writing no
-    /// byte another copy of the run writes; a byte two runs write is written
-    /// by the later run last, the calls finishing in order on the queue).
+    /// their bytes were taken. [`copy_runs`] prunes overwritten bytes and
+    /// groups disjoint copies into runs. A barrier or a separate
+    /// `ExecuteCommandLists` call orders each run behind the previous one.
     /// The copy queue's fence is signalled behind them where the next host
     /// submission's queue goes behind them ([`Host::behind_copies`]), so
     /// that one submission's sends of every class take one signal. The lists
@@ -8173,7 +8278,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let refs: Vec<CopyRef<'_>> = copies
+        let mut refs: Vec<CopyRef<'_>> = copies
             .iter()
             .map(|c| CopyRef {
                 class: c.class,
@@ -8184,26 +8289,25 @@ impl Host {
                 len: c.len,
             })
             .collect();
-        self.copy_send_refs(number, &refs);
+        self.copy_send_refs(number, &mut refs);
     }
 
-    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+    pub(crate) fn copy_send_refs(&self, number: u64, copies: &mut [CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
-        let info = |i: usize| {
-            let c = &copies[i];
+        let info = |c: &CopyRef<'_>| {
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = copy_stream::prepare(copies, info, |copies| copy_runs(copies, opt));
         let count = runs.len();
         if count == 0 {
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
-            runs.emit(k, info, opt, |i, len| {
+            runs.emit(k, |i| info(&copies[i]), opt, |i, len| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
