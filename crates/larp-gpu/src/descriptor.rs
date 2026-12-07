@@ -1620,7 +1620,11 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    let [tag, i, generation] = read_record::<3>(handle);
+    view_from_words(read_record::<3>(handle))
+}
+
+/// Decodes a view from the first three words of a record snapshot.
+pub(crate) fn view_from_words([tag, i, generation]: [u32; 3]) -> Option<View> {
     if tag != VIEW_TAG {
         return None;
     }
@@ -1649,14 +1653,44 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+impl Record {
+    pub(crate) fn from_words([tag, i, generation, a, b, c, d, e]: [u32; 8]) -> Option<Self> {
+        (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Self { i, generation, carried: [a, b, c, d, e] })
+    }
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    Record::from_words(read_record(handle))
+}
+
+#[test]
+fn descriptor_snapshot_keeps_staging_words_and_fallback_view() {
+    #[repr(align(16))]
+    struct Slot([u32; 8]);
+
+    let mut slot = Slot([VIEW_TAG, 17, 23, 1, 2, 3, 4, 5]);
+    let record = &raw mut slot.0;
+    let handle = record as u64;
+    let staged = read_record(handle);
+
+    let [i, generation] = constant_words(0x2000, 256).unwrap();
+    // SAFETY: this test owns the slot and only accesses it on this thread.
+    unsafe { record.write([VIEW_TAG, i, generation, 0, 0, 0, 0, 0]) };
+    let constant = read_record(handle);
+    // SAFETY: as above.
+    unsafe { (*record)[0] = 0 };
+
+    let r = Record::from_words(staged).unwrap();
+    assert_eq!((r.i, r.generation, r.carried), (17, 23, [1, 2, 3, 4, 5]));
+    assert!(Record::from_words(constant).is_none());
+    let [tag, i, generation, ..] = constant;
+    assert!(matches!(view_from_words([tag, i, generation]), Some(View::Constant(0x2000, 256))));
+    assert!(view(handle).is_none());
 }
 
 /// A description of `N` words, if the title passes one.
