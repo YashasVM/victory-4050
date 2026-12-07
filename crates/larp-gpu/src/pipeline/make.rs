@@ -1447,6 +1447,10 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// variant is handled by [`ready`], including its usual cache lookup.
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
+fn should_queue_listed(preload_all: bool, is_compute: bool, is_drawn: bool, is_warmed: bool) -> bool {
+    preload_all || is_compute || is_drawn || is_warmed
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -1454,15 +1458,26 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        let preload_all = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut queued, mut skipped_cold, mut variants] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
-            queued += 1;
+            let want = should_queue_listed(
+                preload_all,
+                p.computes(),
+                keep_drawn_pipeline(p.key()),
+                super::manifest::expected(p.key()).is_some(),
+            );
+            if want {
+                queue(&p);
+                queued += 1;
+            } else {
+                skipped_cold += 1;
+            }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1476,7 +1491,8 @@ fn listed() {
             // used before, as guessed ones caused real creations on warm
             // starts. `takes_quad_mask` keeps the guess to pipelines that can
             // take the mask at all.
-            if let Some(g) = p.graphics.as_deref()
+            if want
+                && let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
                 queue(&shared(Pending::quad_of(&p)));
@@ -1497,8 +1513,9 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + skipped_cold + without_shader,
             queued,
+            skipped_cold,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -2710,6 +2727,15 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn listed_prewarm_skips_cold_undrawn_graphics_unless_preload_requested() {
+        assert!(!should_queue_listed(false, false, false, false));
+        assert!(should_queue_listed(true, false, false, false));
+        assert!(should_queue_listed(false, true, false, false));
+        assert!(should_queue_listed(false, false, true, false));
+        assert!(should_queue_listed(false, false, false, true));
     }
 
     #[test]
