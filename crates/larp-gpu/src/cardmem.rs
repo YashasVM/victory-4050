@@ -147,14 +147,6 @@ pub(crate) fn low(budget: u64) -> bool {
     budget <= 13 << 29
 }
 
-/// Start with 38% for the title's stream pool on low budgets (~1,957 MiB on
-/// a 6 GB RTX 4050). Keeps all 10 Series S categories (1,446 MiB total) 100%
-/// intact with +511 MiB headroom while staying safely below the 5,152 MiB WDDM
-/// VRAM paging cliff (50% / 2,576 MiB caused WDDM thrashing and 20s+ stalls).
-pub(crate) fn stream_budget(budget: u64) -> Option<u64> {
-    low(budget).then_some(budget / 100 * 38)
-}
-
 fn effective(system: u64, asked: u64) -> Option<u64> {
     match (system, asked) {
         (0, 0) => None,
@@ -420,16 +412,13 @@ mod tests {
         f.used = 5200 * MIB;
         assert_eq!(f.growth_room(), 0);
         assert_eq!(f.free_space_goal(), 132 * MIB);
-        assert_eq!(stream_budget(budget).unwrap() / MIB, 2042);
     }
 
     #[test]
     fn low_budget_boundary_and_large_card_policy() {
         let threshold = 6656 * MIB;
         assert!(low(threshold));
-        assert!(stream_budget(threshold).is_some());
         assert!(!low(threshold + 1));
-        assert_eq!(stream_budget(threshold + 1), None);
 
         let f = Figures { budget: 12 << 30, system: 12 << 30, used: 0 };
         assert_eq!(f.target(), 11520 * MIB);

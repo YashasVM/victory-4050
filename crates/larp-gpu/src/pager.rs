@@ -164,21 +164,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     let _ = ASKED.set(budget);
 }
 
-/// The launch budget (`larp run --stream-budget`) or the automatic budget
-/// for a small card takes the place of the title's, with the category
-/// budgets lowered in its ratio. `LARP_AUTO_STREAM_BUDGET=0` disables the
-/// automatic choice.
-///
-/// The title's budgets are constants its graphics init sets by the console
-/// it sees (`xmem_set_stream_budgets`: the pool's and one for each
-/// category), sized for a console's memory; it asks the system nothing.
-/// The card's memory the layer takes for streamed textures and buffers
-/// follows what the title streams, so a card with less memory than the
-/// console needs the title to stream less, and the budgets are the title's
-/// own means for that: its fit lowers the level caps of the lowest
-/// priority owners of a category that is over its budget, and a hand-out
-/// past the pool's is refused. Lowering the pool's alone would refuse
-/// loads without telling the fit what to thin, hence the categories.
+/// An explicit launch budget (`--stream-budget` or `options.ini`) can lower
+/// the title's pool budget. Scale the category budgets as needed so the
+/// title's streaming fit can respond before the pool refuses hand-outs.
 ///
 /// Called from [`open`]: the title's init calls the pager's init right
 /// after it has set the budgets and has read the pool's for nothing but
@@ -187,15 +175,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let manual = ASKED.get().copied().flatten();
-    let automatic = if manual.is_none() && std::env::var("LARP_AUTO_STREAM_BUDGET").as_deref() != Ok("0") {
-        // `policy_budget` initializes the same host the renderer uses if the
-        // title opens its pager before creating its device.
-        crate::cardmem::policy_budget().and_then(|card| crate::cardmem::stream_budget(card).map(|stream| (card, stream)))
-    } else {
-        None
-    };
-    let asked = whole_pages(manual.or_else(|| automatic.map(|(_, stream)| stream)).unwrap_or(0));
+    let asked = whole_pages(ASKED.get().copied().flatten().unwrap_or(0));
     if asked == 0 {
         return;
     }
@@ -203,13 +183,11 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     if own == 0 || asked >= own {
-        if manual.is_some() {
-            tracing::warn!(
-                asked_mb = asked >> 20,
-                title_mb = own >> 20,
-                "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
-            );
-        }
+        tracing::warn!(
+            asked_mb = asked >> 20,
+            title_mb = own >> 20,
+            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+        );
         return;
     }
     let mut raw = [0u64; CATEGORIES];
@@ -233,10 +211,9 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MiB to {} MiB ({}), its category budgets from {} MiB to {} MiB",
+        "streamed memory: the title's pool budget lowered from {} MiB to {} MiB (--stream-budget), its category budgets from {} MiB to {} MiB",
         own >> 20,
         asked >> 20,
-        automatic.map_or_else(|| "--stream-budget".to_owned(), |(card, _)| format!("automatic, {} MiB card budget", card >> 20)),
         mb(0),
         mb(1)
     );
@@ -280,10 +257,10 @@ fn scale_categories(raw: &[u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATE
 
 #[cfg(test)]
 #[test]
-fn automatic_budget_scales_categories_in_whole_pages() {
+fn manual_budget_scales_categories_in_whole_pages() {
     let page = PAGE as u64;
     let own = 6 << 30;
-    let asked = whole_pages(crate::cardmem::stream_budget(5400 << 20).unwrap());
+    let asked = whole_pages((2052 << 20) + page - 1);
     assert_eq!(asked, 2052 << 20);
     assert_eq!(scale_budget(0, asked, own), 0);
     assert_eq!(scale_budget(own, asked, own), asked);

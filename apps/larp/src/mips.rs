@@ -388,6 +388,24 @@ impl Slot {
         // SAFETY: as above.
         unsafe { put(self.0 + 12, levels as u8) }
     }
+    fn retry_levels(self, wanted: u32) -> bool {
+        let texture = self.texture();
+        let installed = if texture != 0 && layer::is_handle(memory(texture)) { self.requested() } else { 0 };
+        // SAFETY: the title's slot, under the mip lock. Leave a newer queued target alone.
+        unsafe {
+            if get::<u8>(self.0 + 13) != wanted as u8 {
+                return false;
+            }
+            put(self.0 + 13, installed);
+        }
+        // The title clamps resident levels when it queues a drop. Undo
+        // that clamp once the failed drop is the last one for this slot.
+        if self.pending().load(Ordering::SeqCst) == 0 && self.resident() < installed {
+            self.set_resident(u32::from(installed));
+            return true;
+        }
+        false
+    }
     fn resident(self) -> u8 {
         // SAFETY: as above.
         unsafe { get(self.0 + 14) }
@@ -498,6 +516,17 @@ fn unreached(address: u64, what: &str) -> ! {
 /// The size each small whole handle was counted at.
 static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Outcomes follow their ring entries, including several changes to the same handle.
+static LEVEL_CHANGES: LazyLock<Mutex<HashMap<usize, (u64, layer::Completion)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn issue_levels(entry: Entry, handle: u64) -> bool {
+    let Some(completion) = layer::issued(handle) else { return false };
+    let succeeded = completion.succeeded();
+    LEVEL_CHANGES.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.0, (handle, completion));
+    succeeded
+}
+
 /// The handles handed out for the title's CPU reader.
 static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -594,6 +623,21 @@ fn release_in_place(handle: u64) {
     layer::release(handle);
 }
 
+fn whole_size(t: &At, class: Class, levels: u32) -> u32 {
+    t.round_size(u32::from(class.pages(class.first(levels))) << 12)
+}
+
+/// Gives back a candidate range and returns the charge retained at issue.
+fn discard_range(handle: u64, size: Option<u32>) -> u32 {
+    match size {
+        Some(size) => release_whole(handle, size).unwrap_or(0),
+        None => {
+            release_in_place(handle);
+            0
+        }
+    }
+}
+
 /// Open a change and return the number of levels the GPU layer can keep.
 fn set_levels(handle: u64, class: Class, wanted: u32, current: u32) -> u32 {
     if layer::is_handle(handle) {
@@ -617,6 +661,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
     // title's lock.
     unsafe {
         let (read_at, write_at) = (get::<u32>(job + 0x68), get::<u32>(job + 0x6C));
+        let mut kept_pages = 0;
         if write_at != read_at {
             let ring = get::<usize>(job + 0x60);
             let (capacity, entries) = (get::<u32>(ring + 0x10), get::<usize>(ring));
@@ -628,7 +673,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 if (levels & 7) as u8 > (levels >> 61) as u8 {
                     let texinfo = entry.texinfo();
                     if levels < 1 << 61 || u64::from(t.class(texinfo).n()) < levels >> 61 {
-                        drop_levels(t, texinfo, entry, &mut counter);
+                        kept_pages += drop_levels(t, texinfo, entry, &mut counter);
                     }
                 }
                 i += 1;
@@ -641,9 +686,10 @@ extern "system" fn residency_update(job: u64) -> u64 {
             }
         }
         let out = get::<i32>(job + 0x7C);
-        if out < 0 {
+        let released_pages = out.saturating_neg().saturating_sub(kept_pages);
+        if released_pages > 0 {
             // 0x140122DBB
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_release((released_pages as u64) << 16);
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -667,14 +713,13 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         // 0x140122F1B (none for a set the layer has on
                         // the card)
                         t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
-                        layer::issued(handle);
-                        t.slot(texinfo).set_requested(entry.wanted());
+                        issue_levels(entry, handle);
                     }
                 } else {
                     if cur == 0 {
                         let texture = if n >= w {
                             // 0x140123043: the first residency, whole.
-                            let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
+                            let size = whole_size(t, class, w);
                             fresh_range(t, texinfo, class.first(w), size, class.size(), &mut counter)
                         } else {
                             // 0x140122F52: the first residency, in place. The
@@ -684,15 +729,16 @@ extern "system" fn residency_update(job: u64) -> u64 {
                             let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
                             let view = u64::from(class.size().wrapping_sub(u32::from(class.base())));
                             // 0x140122FF3
-                            t.create_texture(hash, class, handle, view)
+                            let texture = t.create_texture(hash, class, handle, view);
+                            if texture == 0 {
+                                release_in_place(handle);
+                            }
+                            texture
                         };
-                        if texture == 0 {
-                            unreached(0x1_4012_3060, "tex_create gave no texture for a mip slot");
-                        }
                         entry.set_memory(texture);
                     } else if n >= w {
                         // 0x140123015: whole -> whole.
-                        let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
+                        let size = whole_size(t, class, w);
                         let handle = hand_out_whole(t, texinfo, class, class.first(w), size, t.name_hash(texinfo), &mut counter);
                         entry.set_memory(handle);
                     } else if n >= cur {
@@ -743,7 +789,11 @@ fn fresh_range(t: &At, texinfo: usize, first: u32, size: u32, view: u32, counter
     let handle = hand_out_whole(t, texinfo, class, first, size, hash, counter);
     let view = if view != 0 { view } else { size };
     // 0x145204E12
-    t.create_texture(hash, class, handle, u64::from(view))
+    let texture = t.create_texture(hash, class, handle, u64::from(view));
+    if texture == 0 {
+        *counter = counter.wrapping_sub(discard_range(handle, Some(size)) as i32);
+    }
+    texture
 }
 
 /// The slot takes the job's new texture (the residency update's, at
@@ -770,49 +820,43 @@ fn slot_takes(t: &At, slot: Slot, memory: u64) {
 fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
-    if cur == 0 && w == 0 {
-        // 0x1443C48CF
-        slot.set_texture(entry.memory());
-        slot.set_resident(0);
+    if cur == 0 && entry.memory() == 0 {
         return;
     }
     let class = t.class(texinfo);
     let n = class.n();
     if n >= w {
         // 0x1443C48DF: the whole set into the whole handle.
-        let memory = entry.memory();
-        let handle = if memory == 0 {
-            // 0x1443C490B
-            self::memory(slot.texture())
-        } else if cur != 0 {
-            memory
+        let handle = if cur != 0 {
+            entry.memory()
         } else {
             // The first residency: the handle is the new texture's memory.
-            let handle = self::memory(memory);
-            slot_takes(t, slot, memory);
-            handle
+            self::memory(entry.memory())
         };
         let first = class.first(entry.wanted());
         let bytes = u32::from(class.pages(first)) << 12;
         // 0x1443C4BD8
         t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
-        layer::issued(handle);
+        issue_levels(entry, handle);
         return;
     }
     let (handle, held) = if cur == 0 {
         // 0x1443C48F5: the first residency, in place.
-        slot_takes(t, slot, entry.memory());
-        (self::memory(slot.texture()), 0)
+        (self::memory(entry.memory()), 0)
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
-        let handle = self::memory(slot.texture());
+        let texture = slot.texture();
+        if texture == 0 || !layer::is_handle(memory(texture)) {
+            return;
+        }
+        let handle = memory(texture);
         (handle, set_levels(handle, class, w, cur))
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
     };
     read_in_place(t, handle, texinfo, class, held, w);
-    layer::issued(handle);
+    issue_levels(entry, handle);
 }
 
 fn read_in_place(t: &At, handle: u64, texinfo: usize, class: Class, held: u32, w: u32) {
@@ -857,7 +901,7 @@ fn read_in_place(t: &At, handle: u64, texinfo: usize, class: Class, held: u32, w
 /// to no level gives the slot texture's handle back and releases or empties
 /// the texture; a drop in place shrinks the handle's level set (the title
 /// unmapped the dropped levels' pages, pager op 5 per slice).
-fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
+fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) -> i32 {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
     if cur == 0 && w == 0 {
@@ -867,17 +911,28 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
             slot.set_texture(0);
             slot.set_resident(0);
         }
-        return;
+        return 0;
     }
     let class = t.class(texinfo);
     let n = class.n();
+    let texture = slot.texture();
+    let handle = if texture != 0 { memory(texture) } else { 0 };
+    let first = class.first(cur);
+    let drop_pages = |kept| {
+        let end = u32::from(class.offset(first)) + u32::from(class.pages(first));
+        let start = if kept == 0 { 0 } else { u32::from(class.offset(class.first(kept + 1))) };
+        (end.saturating_sub(start).div_ceil(16) * u32::from(class.slices())) as i32
+    };
+    if handle == 0 {
+        return if n < cur { drop_pages(w) } else { 0 };
+    }
     let keep = if n >= cur {
         // 0x1443C4F1E: a whole set dropped. The residency update calls the
         // drop only for w == 0 or n < w, so with n >= cur > w, w is 0.
         if w != 0 {
             unreached(0x1_443C_4F4E, "a whole set dropped to some levels");
         }
-        let size = t.round_size(u32::from(class.pages(class.first(cur))) << 12);
+        let size = whole_size(t, class, cur);
         // 0x1443C4F49: `tex_mip_free_fresh_range_q`.
         let texture = slot.texture();
         if let Some(bytes) = release_whole(self::memory(texture), size) {
@@ -892,14 +947,13 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
         memory != 0 || dword8 != 0
     } else {
         // 0x1443C4F6D: in place, to fewer.
-        let handle = self::memory(slot.texture());
         let held = set_levels(handle, class, w, cur);
         read_in_place(t, handle, texinfo, class, held, w);
-        layer::issued(handle);
-        if u32::from(slot.resident()) > w {
+        let succeeded = issue_levels(entry, handle);
+        if succeeded && u32::from(slot.resident()) > w {
             slot.set_resident(w);
         }
-        return;
+        return if succeeded && held >= w { 0 } else { drop_pages(w) };
     };
     if keep {
         // 0x1443C4F88
@@ -911,6 +965,7 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
         slot.set_texture(0);
     }
     slot.set_resident(0);
+    0
 }
 
 /// `tex_mip_free_texture_va_q(texture)` 0x14041DB90: an in-place texture's
@@ -1022,7 +1077,17 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
         return 1;
     }
     // 0x144FD2818, 0x144FD2762
-    let handle = memory(t.slot(texinfo).texture());
+    let slot = t.slot(texinfo);
+    let texture = slot.texture();
+    let handle = if texture != 0 { memory(texture) } else { 0 };
+    if handle == 0 {
+        // A first load can still own the candidate texture in its reading job.
+        let changes = LEVEL_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        return u64::from(!changes.keys().any(|&at| {
+            let entry = Entry(at);
+            entry.cur() == 0 && entry.texinfo() == texinfo
+        }));
+    }
     if !layer::is_handle(handle) {
         warn(Warn::NotHandle, || format!("a dropping texture's memory is no handle ({handle:#x})"));
         return 1;
@@ -1039,26 +1104,50 @@ extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     #[cfg(feature = "diagnostics")]
     let w = entry.wanted();
-    swap_levels(at(), texinfo, entry);
-    #[cfg(feature = "diagnostics")]
-    if texinfo != 0 {
-        larp_hle::texevents::mips::swapped(texinfo, w as u8);
+    if swap_levels(at(), texinfo, entry) {
+        #[cfg(feature = "diagnostics")]
+        if texinfo != 0 {
+            larp_hle::texevents::mips::swapped(texinfo, w as u8);
+        }
     }
     0
 }
 
 /// The body of `tex_mip_swap_in_levels`.
-fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
+fn swap_levels(t: &At, texinfo: usize, entry: Entry) -> bool {
     let slot = t.slot(texinfo);
-    let texture = slot.texture();
-    if texture == 0 {
-        return;
-    }
     let (cur, w) = (entry.cur(), entry.wanted());
     let class = t.class(texinfo);
     let n = class.n();
-    if cur != 0 && (n >= cur || n >= w) {
-        let old = memory(texture);
+    let texture = slot.texture();
+    let old = if texture != 0 { memory(texture) } else { 0 };
+    let replacement = cur != 0 && (n >= cur || n >= w);
+    let completed = LEVEL_CHANGES.lock().unwrap_or_else(|e| e.into_inner()).remove(&entry.0);
+    if !completed.is_some_and(|(handle, c)| c.succeeded() && (cur == 0 || old != 0 && (replacement || old == handle))) {
+        let candidate = entry.memory();
+        if candidate != 0 {
+            let whole = (n >= w).then(|| whole_size(t, class, w));
+            let handle = if cur == 0 { memory(candidate) } else { candidate };
+            let bytes = discard_range(handle, whole);
+            if cur == 0 {
+                set_memory(candidate, 0);
+                t.release_ref(candidate);
+            }
+            if bytes != 0 {
+                t.pool_release(u64::from(bytes));
+            }
+        }
+        entry.set_memory(0);
+        if slot.retry_levels(w) && !class.late_view() {
+            t.slot_set_min_mip(texinfo, slot.shown(class));
+        }
+        return false;
+    }
+    if cur == 0 {
+        slot_takes(t, slot, entry.memory());
+    }
+    let texture = slot.texture();
+    if replacement {
         let pitch = if n >= cur {
             // 0x1443C4C78
             let bytes = if n >= w {
@@ -1080,6 +1169,9 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
         }
         entry.set_memory(old);
         slot.pending().fetch_add(1, Ordering::SeqCst);
+        if cur >= w {
+            slot.set_requested(w);
+        }
     } else {
         // 0x1443C4C52: the first residency, or in place -> in place.
         if slot.pending().load(Ordering::SeqCst) == 0 {
@@ -1093,6 +1185,46 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
         // 0x1443C4D8B
         t.set_min_mip(slot.texture(), slot.shown(class));
     }
+    true
+}
+
+#[test]
+fn failed_replacement_keeps_the_guest_handle_and_resident_count() {
+    // A whole-to-in-place upgrade whose candidate cannot be installed.
+    let m = larp_game::mips::mips("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap();
+    let mut globals = Block::<512>::new();
+    let mut slot = Block::<16>::new();
+    let mut texture = Block::<32>::new();
+    let texinfo = Block::<8>::new();
+    let mut job = Block::<16>::new();
+    let t = At { m, base: globals.at_mut() - m.globals.slots };
+    globals.u64(0, slot.at_mut() as u64);
+    globals.u32(m.globals.classes - m.globals.slots + 4, 2 << 24);
+    let installed = layer::HANDLE | 0x1234_5678;
+    texture.u64(0x18, installed);
+    slot.u64(0, texture.at_mut() as u64);
+    slot.0[12..15].copy_from_slice(&[2, 4, 2]);
+    job.u64(0, texinfo.at() as u64 | 2 | (4 << 61));
+    let entry = Entry(job.at_mut());
+    let candidate = layer::hand_out(&Range {
+        kind: Kind::InPlace,
+        texinfo: texinfo.at(),
+        class: 0,
+        desc: [0; 14],
+        first: 0,
+        size: 0,
+        cpu_read: false,
+        shifted: false,
+        content: None,
+    });
+    entry.set_memory(candidate);
+    assert!(!issue_levels(entry, candidate));
+
+    assert!(!swap_levels(&t, texinfo.at(), entry));
+    assert_eq!(texture.get64(0x18), installed);
+    assert_eq!(&slot.0[12..15], &[2, 2, 2]);
+    assert_eq!(slot.0[11], 0);
+    assert_eq!(entry.memory(), 0);
 }
 
 /// In place of `tex_mip_slot_free_memory_q(texinfo, &slot.texture) ->
