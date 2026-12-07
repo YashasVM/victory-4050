@@ -9,6 +9,7 @@
 #>
 param(
     [switch]$RunGame,
+    [switch]$CompileOnly,
     [string]$GameExe = 'C:\Users\ADMIN\Downloads\GTA6.Xbox\game_scarlett_master.exe',
     [string]$LarpExe = 'C:\Users\ADMIN\code\larp\target\release\larp.exe',
     [string]$OutDir = "$env:LOCALAPPDATA\larp\bench\latest",
@@ -91,12 +92,20 @@ public static class BenchWin32 {
     Remove-Item $logPath,$errPath,$csvPath -ErrorAction SilentlyContinue
     "timestamp,vram_mib,gpu_util,fps,draws,being_made,phase" | Out-File $csvPath -Encoding utf8
 
+    $captureDir = Join-Path $OutDir 'captures'
+    New-Item -ItemType Directory -Force -Path $captureDir | Out-Null
+    Get-ChildItem $captureDir -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
     $env:LARP_SHADER_REPLACE = 'C:\Users\ADMIN\code\larp\target\shader-replace'
+    $dlssDir = Join-Path (Split-Path $LarpExe) 'dlss'
+    if (Test-Path (Join-Path $dlssDir 'nvngx_dlss.dll')) { $env:LARP_DLSS_PATH = $dlssDir }
+    if (-not $env:LARP_PIPELINE_WORKERS) { $env:LARP_PIPELINE_WORKERS = '4' }
+    $env:LARP_CAPTURE = $captureDir
     $env:LARP_SKIP_BINK = '1'
     $env:LARP_CONTROLS = 'auto'
     $env:LARP_INPUT_SCRIPT = $inputScript
     $env:LARP_DISPLAY_MODE = 'windowed'
-    $env:LARP_D3D12_DRED = '1'
+    Remove-Item Env:LARP_D3D12_DRED -ErrorAction SilentlyContinue
 
     $proc = Start-Process -FilePath $LarpExe `
         -ArgumentList @('run', $GameExe, '--console', 'series-s', '--execute') `
@@ -155,24 +164,25 @@ public static class BenchWin32 {
 
         if ($inGame -and $shots.Count -lt 4) {
             $elapsed = ((Get-Date) - $inGameAt).TotalSeconds
-            if ($elapsed -ge ($shots.Count * 7 + 5) -and $proc.MainWindowHandle -ne [IntPtr]::Zero) {
-                [BenchWin32]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
-                Start-Sleep -Milliseconds 250
-                $rect = New-Object BenchWin32+RECT
-                if ([BenchWin32]::GetWindowRect($proc.MainWindowHandle, [ref]$rect)) {
-                    $w = $rect.Right - $rect.Left; $h = $rect.Bottom - $rect.Top
-                    if ($w -gt 200 -and $h -gt 200) {
-                        $shotPath = Join-Path $OutDir ("ingame_{0}.png" -f ($shots.Count + 1))
-                        $bmp = New-Object System.Drawing.Bitmap($w, $h)
-                        $g = [System.Drawing.Graphics]::FromImage($bmp)
-                        $g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)
-                        $bmp.Save($shotPath, [System.Drawing.Imaging.ImageFormat]::Png)
-                        $g.Dispose(); $bmp.Dispose()
-                        $shots.Add($shotPath)
-                        Write-Host "[$ts] Screenshot saved -> $shotPath"
-                    }
+            if ($elapsed -ge ($shots.Count * 7 + 5)) {
+                # Trigger larp's native D3D12 backbuffer PNG capture via `now` file
+                $beforePngs = @(Get-ChildItem $captureDir -Filter 'frame-*.png' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+                New-Item -ItemType File -Force -Path (Join-Path $captureDir 'now') | Out-Null
+                Start-Sleep -Milliseconds 1200
+                $afterPngs = @(Get-ChildItem $captureDir -Filter 'frame-*.png' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -ExpandProperty FullName)
+                $newPng = $afterPngs | Where-Object { $beforePngs -notcontains $_ } | Select-Object -Last 1
+                if ($newPng) {
+                    $shotPath = Join-Path $OutDir ("ingame_{0}.png" -f ($shots.Count + 1))
+                    Copy-Item $newPng $shotPath -Force
+                    $shots.Add($shotPath)
+                    Write-Host "[$ts] Native D3D12 in-game screenshot saved -> $shotPath"
                 }
             }
+        }
+
+        if ($CompileOnly -and $lastBeingMade -ne $null -and $lastBeingMade -eq 0 -and $draws -gt 0) {
+            Write-Host "[$ts] All shaders compiled and cached! Stopping cleanly (-CompileOnly)..."
+            break
         }
 
         if ($inGame -and $shots.Count -ge 4 -and ((Get-Date) - $inGameAt).TotalSeconds -ge $InGameSeconds) {
@@ -180,7 +190,12 @@ public static class BenchWin32 {
         }
     }
 
-    if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+    if (-not $proc.HasExited) {
+        $null = $proc.CloseMainWindow()
+        if (-not $proc.WaitForExit(5000)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     $report.gameplay.reached_ingame = $inGame
     $report.gameplay.peak_vram_mib = $peakVram

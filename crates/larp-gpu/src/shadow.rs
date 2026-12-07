@@ -235,10 +235,11 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// shaders, as before, and goes back to the title the next time a declared
 /// range holds its piece (before: never).
 ///
-/// Smaller cards keep their card mirrors for larger buffers, so medium
-/// buffers leave room for the title's textures and targets.
+/// Smaller cards cap total card mirrors + hashes tighter (with idle-mirror
+/// eviction keeping the hot set resident), while keeping the 1 MiB minimum so
+/// 1–8 MiB visibility/room-wall buffers still use card-side hash compare.
 pub(crate) fn card_limits(low_budget: bool, override_bytes: Option<u64>) -> (u64, u64) {
-    let (least, most) = if low_budget { (8 << 20, 384 << 20) } else { (1 << 20, 1024 << 20) };
+    let (least, most) = if low_budget { (1 << 20, 512 << 20) } else { (1 << 20, 1024 << 20) };
     (least, override_bytes.unwrap_or(most))
 }
 
@@ -1769,9 +1770,9 @@ mod vram_tests {
 
     #[test]
     fn card_limits_follow_budget_and_override() {
-        assert_eq!(card_limits(true, None), (8 << 20, 384 << 20));
+        assert_eq!(card_limits(true, None), (1 << 20, 512 << 20));
         assert_eq!(card_limits(false, None), (1 << 20, 1024 << 20));
-        assert_eq!(card_limits(true, Some(256 << 20)), (8 << 20, 256 << 20));
+        assert_eq!(card_limits(true, Some(256 << 20)), (1 << 20, 256 << 20));
         assert_eq!(card_limits(false, Some(0)), (1 << 20, 0));
     }
 
@@ -1825,7 +1826,7 @@ mod vram_tests {
         static TOTAL: AtomicU64 = AtomicU64::new(0);
         static SIDES: AtomicU64 = AtomicU64::new(0);
         let (least, cap) = card_limits(true, None);
-        let cold = CardCharge::reserve(256 << 20, cap, &TOTAL, &SIDES).unwrap();
+        let cold = CardCharge::reserve(352 << 20, cap, &TOTAL, &SIDES).unwrap();
         let live = CardCharge::reserve(64 << 20, cap, &TOTAL, &SIDES).unwrap();
         let wanted = 128 << 20;
         let now = 160;
