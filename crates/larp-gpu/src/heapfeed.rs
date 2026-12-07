@@ -7,9 +7,8 @@
 //! which is the layer's only copy of it (`crate::shadow`, the fed heap).
 //! Its whole range goes up once when it is made ([`fill`]). After that the
 //! title-side hooks call [`written`] with each range the title announces:
-//! the bytes are taken from title memory at once, on the caller's thread,
-//! and a copy of them into the card buffer is queued. Arena uploads can
-//! hold their snapshots in ordinary memory until they are packed for sending.
+//! the bytes are taken from title memory into upload memory at once, on the
+//! caller's thread, and a copy of them into the card buffer is queued.
 //! Ahead of every host submission the copies queued so far go to the copy
 //! queue (`crate::host`, `Host::copy_send`), and the submission's queue
 //! waits for them (`Host::behind_copies`). Nothing comes back from the card
@@ -186,20 +185,13 @@ pub struct Region {
 
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer. A snapshot, if present, is staged when the batch is drained.
+/// buffer.
 pub(crate) struct Queued {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
-    snapshot: Option<Snapshot>,
-}
-
-struct Snapshot {
-    /// Offset in `Feed::snapshots`, and start of the reserved staging piece.
-    bytes: usize,
-    staging: usize,
 }
 
 /// The card buffer and what it is of.
@@ -223,7 +215,6 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
-    snapshots: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -244,7 +235,6 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
-    snapshots: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -321,11 +311,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock, or uninitialized snapshot space.
-    let into = unsafe {
-        dst.write_bytes(0, len);
-        std::slice::from_raw_parts_mut(dst, len)
-    };
+    // by this thread under the feed's lock.
+    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
     }
@@ -341,34 +328,21 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        let snapshot = if arena.is_some()
-            && len != 0
-            && crate::perf_flags::opt_copy_batch()
-            && self.snapshots.try_reserve(len as usize).is_ok()
-        {
-            Some(Snapshot { bytes: self.snapshots.len(), staging: data as usize })
-        } else {
-            None
-        };
-        let dest = if snapshot.is_some() { self.snapshots.spare_capacity_mut().as_mut_ptr().cast() } else { data };
         // With the check: taken into the model, and from there into the
-        // snapshot or directly into upload memory.
+        // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `dest` has room for `len` bytes and is apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dest, to - from) };
-        } else {
-            take(from, dest, to - from);
+            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
+            // apart from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            QUEUED.store(true, Ordering::Release);
+            return Ok(());
         }
-        #[cfg(not(feature = "diagnostics"))]
-        take(from, dest, to - from);
-        if let Some(snapshot) = &snapshot {
-            // SAFETY: the snapshot's bytes were initialized above.
-            unsafe { self.snapshots.set_len(snapshot.bytes + len as usize) };
-        }
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, snapshot });
+        take(from, data, to - from);
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -1628,104 +1602,49 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Emits each connected destination range. Its writes are in announcement
-/// order if they overlap, so the last snapshot of each byte wins.
-fn packed_ranges(
-    writes: &mut [(u64, u64, usize)],
-    mut emit: impl FnMut(u64, u64, &[(u64, u64, usize)]),
-) {
-    writes.sort_unstable_by_key(|&(from, ..)| from);
-    let mut remaining = writes;
-    while let Some(&(from, mut to, _)) = remaining.first() {
-        let mut n = 1;
-        let mut overlap = false;
-        while let Some(&(next_from, next_to, _)) = remaining.get(n).filter(|w| w.0 <= to) {
-            overlap |= next_from < to;
-            to = to.max(next_to);
-            n += 1;
-        }
-        let (range, rest) = remaining.split_at_mut(n);
-        if overlap {
-            range.sort_unstable_by_key(|&(_, _, order)| order);
-        }
-        emit(from, to, range);
-        remaining = rest;
-    }
-}
-
-fn pack(queued: Vec<Queued>, snapshots: &[u8], writes: &mut Vec<(u64, u64, usize)>) -> Vec<Queued> {
-    let _zone = larp_tracy::zone!("pack fed heap uploads");
-    let mut packed = Vec::new();
-    for group in queued.chunk_by(|a, b| a.snapshot.is_some() && b.snapshot.is_some() && a.arena == b.arena) {
-        let first = &group[0];
-        let Some(snapshot) = &first.snapshot else {
-            packed.push(Queued { buffer: first.buffer.clone(), snapshot: None, ..*first });
-            continue;
-        };
-        writes.clear();
-        writes.extend(group.iter().enumerate().map(|(i, q)| (q.at, q.at + q.len, i)));
-        let mut offset = first.offset;
-        packed_ranges(writes, |from, to, members| {
-            for &(at, end, i) in members {
-                let q = &group[i];
-                let bytes = q.snapshot.as_ref().expect("packed uploads have snapshots").bytes;
-                let data = &snapshots[bytes..bytes + (end - at) as usize];
-                let dest = (snapshot.staging + (offset - first.offset + (at - from)) as usize) as *mut u8;
-                // SAFETY: consecutive pieces in this arena reserved at least
-                // the sum of the input lengths. Packing touches only their
-                // prefix, which cannot be reused before this submission ends.
-                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dest, data.len()) };
-            }
-            let len = to - from;
-            packed.push(Queued { buffer: first.buffer.clone(), offset, arena: first.arena, at: from, len, snapshot: None });
-            offset += len;
-        });
-    }
-    packed
-}
-
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    thread_local! {
-        static PACK_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(u64, u64, usize)>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    let (queued, buffer) = {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        let queued = std::mem::take(&mut feed.queued);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        let heap = feed.heap.as_ref()?;
+        (queued, heap.shadow.buffer.clone())
+    };
+    if queued.is_empty() {
+        return None;
     }
-    PACK_SCRATCH.with(|scratch| {
-        let (snapshots, writes) = &mut *scratch.borrow_mut();
-        let (mut queued, buffer) = {
-            let mut feed = feed();
-            QUEUED.store(false, Ordering::Release);
-            if feed.queued.is_empty() {
-                return None;
-            }
-            let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
-            let queued = std::mem::take(&mut feed.queued);
-            for q in &queued {
-                feed.staging.taken(q.arena, number);
-            }
-            std::mem::swap(&mut feed.snapshots, snapshots);
-            (queued, buffer)
-        };
-        if crate::cardzones::times() {
-            lie(&queued);
-        }
-        if !snapshots.is_empty() {
-            queued = pack(queued, snapshots, writes);
-            snapshots.clear();
-        }
-        Some((queued, buffer))
-    })
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    Some((queued, buffer))
 }
 
-/// Ahead of host submission `number`'s lists: queued bytes go to the copy
-/// queue (`Host::copy_send`), with the staging pieces taken by `number`.
-/// The submission's queue goes behind them where its lists are sent
-/// (`Host::behind_copies`).
+/// Ahead of host submission `number`'s lists: every copy queued so far goes
+/// to the copy queue (`Host::copy_send`), in the order queued, the staging
+/// pieces taken by `number`. The submission's queue goes behind them where
+/// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = take_for_send(number) else {
-        return;
+    let (queued, buffer) = {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        let queued = std::mem::take(&mut feed.queued);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        let Some(heap) = &feed.heap else { return };
+        (queued, heap.shadow.buffer.clone())
     };
+    if queued.is_empty() {
+        return;
+    }
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
@@ -1744,46 +1663,5 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
-    }
-}
-
-#[cfg(test)]
-mod packing_tests {
-    use super::packed_ranges;
-
-    fn pack(writes: &[(u64, &[u8])]) -> Vec<(u64, Vec<u8>)> {
-        let mut order: Vec<_> = writes
-            .iter()
-            .enumerate()
-            .map(|(i, (from, bytes))| (*from, *from + bytes.len() as u64, i))
-            .collect();
-        let mut packed = Vec::new();
-        packed_ranges(&mut order, |from, to, members| {
-            let mut data = vec![0; (to - from) as usize];
-            for &(a, b, i) in members {
-                data[(a - from) as usize..(b - from) as usize].copy_from_slice(writes[i].1);
-            }
-            packed.push((from, data));
-        });
-        packed
-    }
-
-    #[test]
-    fn adjacent_destinations_pack_from_separate_snapshots() {
-        assert_eq!(pack(&[(14, b"ef"), (10, b"ab"), (12, b"cd")]), vec![(10, b"abcdef".to_vec())]);
-    }
-
-    #[test]
-    fn overlapping_uploads_keep_last_announced_bytes() {
-        assert_eq!(pack(&[(12, b"cdef"), (10, b"ABCD"), (12, b"!")]), vec![(10, b"AB!Def".to_vec())]);
-    }
-
-    #[test]
-    fn a_gap_has_no_upload() {
-        let mut destination = *b"........";
-        for (at, bytes) in pack(&[(5, b"fg"), (1, b"bc"), (7, b"h")]) {
-            destination[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
-        }
-        assert_eq!(&destination, b".bc..fgh");
     }
 }

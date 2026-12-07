@@ -3597,8 +3597,6 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    /// Plain refresh bounds for the submission's first write-watch ask.
-    refresh_spans: FastMap<usize, RefreshSpan>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -3667,24 +3665,7 @@ struct Deferred {
     ends_at_write: bool,
 }
 
-struct RefreshSpan {
-    /// Index of the first plain refresh of this shadow in `Deferred::copies`.
-    step: usize,
-    from: usize,
-    to: usize,
-}
-
 impl Deferred {
-    fn note_refresh(&mut self, shadow: usize, from: usize, len: usize) {
-        let span = self.refresh_spans.entry(shadow).or_insert(RefreshSpan {
-            step: self.copies.len(),
-            from,
-            to: from + len,
-        });
-        span.from = span.from.min(from);
-        span.to = span.to.max(from + len);
-    }
-
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3702,7 +3683,6 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
-            refresh_spans,
             uploads,
             upload_bytes,
             kept,
@@ -3730,7 +3710,6 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
-        refresh_spans.reuse();
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
@@ -9568,6 +9547,18 @@ impl Host {
                 let (spans, ranges) = &mut *cell.borrow_mut();
                 spans.reuse();
                 ranges.reuse();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len, _) = step
+                            && !shadow.unwatched()
+                        {
+                            let span = spans
+                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                .or_insert((*address, *address + *len));
+                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                        }
+                    }
+                }
                 // The sources of steps done on the card ([`copy_late`],
                 // [`refresh_late`]): whether the title wrote them under the
                 // flights' writes is told by this asking.
@@ -9578,15 +9569,6 @@ impl Host {
                     let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((a, b));
                     *span = (span.0.min(a), span.1.max(b));
                 };
-                for list in runs {
-                    let deferred = list.deferred();
-                    for span in deferred.refresh_spans.values() {
-                        let Step::Refresh(shadow, ..) = &deferred.copies[span.step] else {
-                            unreachable!("refresh span must name its recorded refresh");
-                        };
-                        add_span(shadow, span.from, span.to);
-                    }
-                }
                 PLANNED.with(|p| {
                     for planned in p.borrow().values() {
                         match planned {
@@ -11202,7 +11184,6 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
-            deferred.note_refresh(key.0, address, len);
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
@@ -14690,29 +14671,3 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
-
-#[cfg(test)]
-mod refresh_span_tests {
-    use super::*;
-
-    #[test]
-    fn refresh_bounds_are_per_shadow_and_survive_write_boundaries() {
-        let mut steps = Deferred::default();
-        steps.note_refresh(1, 200, 10);
-        steps.copies.push(Step::Copy(100, 300, 10, StepFrom::CopyRegion));
-        steps.refreshed.clear();
-        steps.note_refresh(2, 205, 20);
-        steps.copies.push(Step::Run(Box::new(|| {})));
-        steps.refreshed.clear();
-        steps.note_refresh(1, 100, 20);
-        steps.note_refresh(1, 300, 10);
-
-        assert_eq!(steps.refresh_spans.len(), 2);
-        let span = &steps.refresh_spans[&1];
-        assert_eq!((span.step, span.from, span.to), (0, 100, 310));
-        let span = &steps.refresh_spans[&2];
-        assert_eq!((span.step, span.from, span.to), (1, 205, 225));
-        steps.clear();
-        assert!(steps.refresh_spans.is_empty());
-    }
-}
