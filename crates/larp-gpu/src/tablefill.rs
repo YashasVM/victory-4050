@@ -54,6 +54,7 @@ pub(crate) const CBV: u32 = 2;
 pub(crate) const CLASS_SHIFT: u32 = 16;
 /// The entry's index in the table.
 pub(crate) const INDEX: u32 = 0xFFFF;
+const SHAPE: u32 = INDEX | 3 << CLASS_SHIFT;
 
 thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
@@ -123,43 +124,152 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
-    } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
-    };
-    let mut at = layout + 24;
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
+    // SAFETY: a layout named by the title's fill or persistent table.
+    let shape = unsafe { Layout::read(layout, persistent) };
+    out.reserve(shape.len());
+    let mut words = shape.words;
+    for (class, n) in [SRV, UAV, CBV].into_iter().zip(shape.runs) {
         for _ in 0..n {
-            // SAFETY: as above, the layout's words.
-            let word = unsafe { (at as *const u32).read_unaligned() };
-            at += 4;
-            let k = word >> 16 & 0x3FF;
-            if k >= count {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        layout = format_args!("{layout:#x}"),
-                        k,
-                        count,
-                        "descriptor tables: a layout names an entry past the table's size; left out (said once)"
-                    )
-                });
-                continue;
+            // SAFETY: the header gives the number of layout words.
+            let k = unsafe { index_at(words) };
+            words += 4;
+            if k < shape.count {
+                out.push(k | class << CLASS_SHIFT);
+            } else {
+                bad_index(layout, k, shape.count);
             }
-            out.push(k | class << CLASS_SHIFT);
         }
     }
-    Some(count)
+    Some(shape.count)
+}
+
+struct Layout {
+    count: u32,
+    runs: [usize; 3],
+    words: u64,
+}
+
+impl Layout {
+    unsafe fn read(layout: u64, persistent: bool) -> Self {
+        // SAFETY: the caller supplies a live title layout. These are its
+        // slot count and the runs read by its fill.
+        let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+        let byte = |offset| usize::from(unsafe { ((layout + offset) as *const u8).read() });
+        let mut runs = [byte(11u64), byte(13), byte(15)];
+        if persistent {
+            runs[SRV as usize] += byte(10);
+            runs[UAV as usize] += byte(12);
+        }
+        Self { count, runs, words: layout + 24 }
+    }
+
+    fn len(&self) -> usize {
+        self.runs.iter().sum()
+    }
+}
+
+/// The table slot named by this layout word.
+unsafe fn index_at(at: u64) -> u32 {
+    // SAFETY: the caller supplies the address of a live layout word.
+    unsafe { (at as *const u32).read_unaligned() >> 16 & 0x3FF }
+}
+
+#[cold]
+fn bad_index(layout: u64, k: u32, count: u32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            layout = format_args!("{layout:#x}"),
+            k,
+            count,
+            "descriptor tables: a layout names an entry past the table's size; left out (said once)"
+        )
+    });
+}
+
+/// Whether a transient layout still names the previous list's exact shape.
+/// Title memory can be reused, so re-read the header and every layout word.
+/// A layout with skipped entries goes through the full decoder.
+///
+/// SAFETY: `layout` names the live layout from the title's fill.
+pub(crate) unsafe fn matches_transient(layout: u64, count: u32, entries: &[u32]) -> bool {
+    // SAFETY: the caller supplies the live layout.
+    let Layout { count: slots, runs, mut words } = unsafe { Layout::read(layout, false) };
+    if slots != count || runs.iter().sum::<usize>() != entries.len() {
+        return false;
+    }
+    let mut entries = entries;
+    for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
+        let (run, rest) = entries.split_at(n);
+        for &entry in run {
+            // SAFETY: the header gives the number of layout words.
+            let k = unsafe { index_at(words) };
+            if entry & SHAPE != k | class << CLASS_SHIFT {
+                return false;
+            }
+            words += 4;
+        }
+        entries = rest;
+    }
+    true
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn matches_refill_shape_only_while_the_live_layout_agrees() {
+        // The first byte is padding so the layout can be read unaligned.
+        let mut raw = [0u8; 1 + 24 + 3 * 4];
+        raw[9] = 9;
+        raw[12] = 2;
+        raw[14] = 1;
+        raw[25..29].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        raw[29..33].copy_from_slice(&(2u32 << 16).to_le_bytes());
+        raw[33..37].copy_from_slice(&(3u32 << 16).to_le_bytes());
+        let address = |raw: &[u8]| raw[1..].as_ptr() as u64;
+        let original = address(&raw);
+        let mut decoded = Vec::new();
+        assert_eq!(entries(Described::Transient(original), &mut decoded), Some(9));
+        assert_eq!(decoded, [1, 2, 3 | UAV << CLASS_SHIFT]);
+        // Existing entries can also hold ownership and readability flags.
+        decoded[0] |= 0xf800_0000;
+        let matches = |raw: &[u8]| {
+            assert_eq!(address(raw), original);
+            // SAFETY: `raw[1..]` holds the whole layout described by its header.
+            unsafe { matches_transient(address(raw), 9, &decoded) }
+        };
+        assert!(matches(&raw));
+        raw[25] = 7;
+        assert!(matches(&raw));
+        raw[27] = 2;
+        raw[31] = 1;
+        assert!(!matches(&raw));
+        raw[27] = 1;
+        raw[31] = 2;
+        raw[12] = 1;
+        raw[14] = 2;
+        assert!(!matches(&raw));
+        raw[12] = 2;
+        raw[14] = 1;
+        raw[9] = 10;
+        assert!(!matches(&raw));
+    }
+
+    #[test]
+    fn out_of_bounds_entries_fall_back_to_the_decoder() {
+        let mut raw = [0u8; 24 + 2 * 4];
+        raw[8] = 1;
+        raw[11] = 2;
+        raw[28..32].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        let layout = raw.as_ptr() as u64;
+        let mut decoded = Vec::new();
+        assert_eq!(entries(Described::Transient(layout), &mut decoded), Some(1));
+        assert_eq!(decoded, [0]);
+        // SAFETY: `raw` holds both words described by the header.
+        assert!(!unsafe { matches_transient(layout, 1, &decoded) });
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects
