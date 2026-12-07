@@ -258,8 +258,8 @@ static CARD_HASHES: AtomicU64 = AtomicU64::new(0);
 /// was too small for it.
 static CARD_QUOTA_MISS: AtomicU64 = AtomicU64::new(0);
 
-const CARD_IDLE_FRAMES: u64 = 180;
-const CARD_PRESSURE_IDLE_FRAMES: u64 = 60;
+const CARD_IDLE_FRAMES: u64 = 900;
+const CARD_PRESSURE_IDLE_FRAMES: u64 = 180;
 
 fn card_sized(size: u64, least: u64) -> bool {
     size >= least && size < 1 << 30
@@ -1629,7 +1629,7 @@ pub(crate) fn let_go_idle() {
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                let (ms, frames) = if trim_mapped && s.mapped { (0, 2) } else { (idle_ms, 4) };
+                let (ms, frames) = if trim_mapped && s.mapped { (2000, 30) } else { (idle_ms, 4) };
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
                 !s.owned
@@ -1815,10 +1815,10 @@ mod vram_tests {
     #[test]
     fn card_side_idle_time_protects_recently_used_mirrors() {
         assert!(!card_side_idle(100, 99, true));
-        assert!(!card_side_idle(100, 159, true));
-        assert!(card_side_idle(100, 160, true));
-        assert!(!card_side_idle(100, 279, false));
-        assert!(card_side_idle(100, 280, false));
+        assert!(!card_side_idle(100, 279, true));
+        assert!(card_side_idle(100, 280, true));
+        assert!(!card_side_idle(100, 999, false));
+        assert!(card_side_idle(100, 1000, false));
     }
 
     #[test]
@@ -1829,22 +1829,22 @@ mod vram_tests {
         let cold = CardCharge::reserve(352 << 20, cap, &TOTAL, &SIDES).unwrap();
         let live = CardCharge::reserve(64 << 20, cap, &TOTAL, &SIDES).unwrap();
         let wanted = 128 << 20;
-        let now = 160;
+        let now = 280;
         let used = TOTAL.load(Ordering::Relaxed);
         assert!(CardCharge::reserve(wanted, cap, &TOTAL, &SIDES).is_none());
         // This request misses even though the quota is below its high-water mark.
         assert!(!card_quota_pressure(used, cap, 0, now));
-        let pressure = card_quota_pressure(used, cap, 151, now);
+        let pressure = card_quota_pressure(used, cap, 271, now);
         assert!(pressure);
         assert!(card_side_idle(100, now, pressure));
-        assert!(!card_side_idle(159, now, pressure));
-        assert_eq!(promotion_rank(159, wanted, now, least, cap - used), None);
+        assert!(!card_side_idle(279, now, pressure));
+        assert_eq!(promotion_rank(279, wanted, now, least, cap - used), None);
 
         // No quota is available until the evicted resource's charge is released.
         drop(cold);
         let remaining = TOTAL.load(Ordering::Relaxed);
         assert_eq!(remaining, live.bytes);
-        assert_eq!(promotion_rank(159, wanted, now, least, cap - remaining), Some((159, wanted)));
+        assert_eq!(promotion_rank(279, wanted, now, least, cap - remaining), Some((279, wanted)));
         let hot = CardCharge::reserve(wanted, cap, &TOTAL, &SIDES).unwrap();
         assert_eq!(SIDES.load(Ordering::Relaxed), live.bytes + hot.bytes);
     }
@@ -1852,13 +1852,13 @@ mod vram_tests {
     #[test]
     fn promotion_requires_a_recent_eligible_copy() {
         let (least, cap) = card_limits(true, None);
-        let now = 200;
+        let now = 1000;
         assert_eq!(promotion_rank(u64::MAX, least, now, least, cap), None);
-        assert_eq!(promotion_rank(140, least, now, least, cap), None);
-        assert_eq!(promotion_rank(141, least - 1, now, least, cap), None);
-        assert_eq!(promotion_rank(141, least, now, least, cap), Some((141, least)));
+        assert_eq!(promotion_rank(820, least, now, least, cap), None);
+        assert_eq!(promotion_rank(821, least - 1, now, least, cap), None);
+        assert_eq!(promotion_rank(821, least, now, least, cap), Some((821, least)));
         assert!(card_quota_pressure(cap - cap / 8, cap, 0, now));
-        assert!(!card_quota_pressure(0, cap, 21, now));
+        assert!(!card_quota_pressure(0, cap, 101, now));
     }
 }
 

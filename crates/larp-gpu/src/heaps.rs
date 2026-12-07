@@ -137,7 +137,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 
 fn card_heap_policy(figures: Option<Figures>) -> (u64, bool) {
     let low = low_card_budget(figures);
-    (if low { LOW_CARD_HEAP } else { HEAP }, !low && !card_pressure(figures))
+    (if low { LOW_CARD_HEAP } else { HEAP }, !card_pressure(figures))
 }
 
 /// Recheck the retention policy even when no new card buffers are made.
@@ -512,7 +512,9 @@ mod tests {
     #[test]
     fn card_heap_size_and_spare_follow_the_budget() {
         let low = Figures { budget: LOW_CARD_BUDGET, system: 8 << 30, used: 0 };
-        assert_eq!(card_heap_policy(Some(low)), (32 << 20, false));
+        assert_eq!(card_heap_policy(Some(low)), (32 << 20, true));
+        let low_near = low.target() - HEAP;
+        assert_eq!(card_heap_policy(Some(Figures { used: low_near, ..low })), (32 << 20, false));
         let roomy = Figures { budget: low.budget + 1, ..low };
         let near = roomy.target() - HEAP;
         assert_eq!(card_heap_policy(Some(Figures { used: near - 1, ..roomy })), (128 << 20, true));

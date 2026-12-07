@@ -284,11 +284,11 @@ fn automatic_budget_scales_categories_in_whole_pages() {
     let page = PAGE as u64;
     let own = 6 << 30;
     let asked = whole_pages(crate::cardmem::stream_budget(5400 << 20).unwrap());
-    assert_eq!(asked, 1944 << 20);
+    assert_eq!(asked, 2700 << 20);
     assert_eq!(scale_budget(0, asked, own), 0);
     assert_eq!(scale_budget(own, asked, own), asked);
-    assert_eq!(scale_budget(51 * page, asked, own), 16 * page);
-    assert_eq!(scale_budget(1 << 30, asked, own), 324 << 20);
+    assert_eq!(scale_budget(51 * page, asked, own), 22 * page);
+    assert_eq!(scale_budget(1 << 30, asked, own), 450 << 20);
 
     // Series S categories sum to 1,446 MiB: must stay 100% intact under 2,163 MiB.
     let series_s = [
