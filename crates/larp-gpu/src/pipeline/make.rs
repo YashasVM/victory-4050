@@ -1994,7 +1994,7 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
-/// The most workers a PC's memory lets compile at once.
+/// The most workers a PC's memory lets compile at once while in gameplay.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
@@ -2007,12 +2007,21 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
+/// The most workers a PC's memory lets compile at once during the menu hold,
+/// before the open world has loaded into RAM.
+fn hold_memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 8,
+        Some(gb) if gb <= 24 => 10,
+        _ => memory_cap(ram_gib),
+    }
+}
+
 /// How many workers make pipelines while the title is held at its menu
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
+/// the memory lets ([`hold_memory_cap`]). Extra workers exit once the hold ends.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    logical.clamp(2, 24).min(hold_memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2128,7 +2137,7 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
     }
 }
 
-const RAISE_IN_HOLD_DEFAULT: bool = false;
+const RAISE_IN_HOLD_DEFAULT: bool = true;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -2715,8 +2724,8 @@ mod tests {
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
         assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
+        assert_eq!(hold_workers_for(12, Some(15)), 8);
+        assert_eq!(hold_workers_for(12, Some(23)), 10);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
         assert_eq!(hold_workers_for(32, Some(63)), 16);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
