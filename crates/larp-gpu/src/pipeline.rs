@@ -259,28 +259,33 @@ impl Shader {
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
     /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// a program that does not translate, and for ordinary replacements.
+    /// Replacements of a matched translation keep this variant and can
+    /// override its code separately.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
+                    return None;
+                }
+                let replaced = self.translated()?.replaced;
+                if replaced && !crate::shader_replace::exact_pixel(&self.hash) {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = translate(&self.container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
+                        if replaced {
+                            crate::shader_replace::apply_quad(&self.hash, &mut t.host);
+                        }
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(

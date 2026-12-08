@@ -261,6 +261,13 @@ A program with a spilled user-data table is refused.
 
 ## From a translation
 
+For a codegen A/B test, place the candidate at `<hash>.<stage>.dxil` with a
+`<hash>.<stage>.baseline` containing the BLAKE3 hex digest of the original host
+DXIL container. The candidate's non-DXIL parts must match the original exactly.
+The loader keeps the translation's descriptor metadata. A pixel shader's
+quad-mask translation stays active and can have its own candidate and baseline
+in `quad-mask/` under the matching heap layout.
+
 Some files here are the translation itself turned into HLSL (dxil-spirv, SPIRV-Cross) with its bindings restored:
 `<hash>.compute.hlsl` and `<hash>.compute.views` for a program whose query sites the translator substitutes by
 host ray queries (an entry in `crates/larp-shader/src/emit/sites/table.rs`). Such a file reads the user data as

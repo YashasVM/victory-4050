@@ -38,6 +38,12 @@
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
+//!
+//! A `<hash>.<stage>.baseline` file holds the BLAKE3 digest of the
+//! original host DXIL. This opts a replacement into preserving the original
+//! translation's interface and requires identical non-DXIL container parts.
+//! A pixel shader in this mode can replace its quad mask variant with a
+//! separately matched file in `quad-mask/`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -164,6 +170,10 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Exact original host DXIL required by this replacement.
+    baseline: Option<blake3::Hash>,
+    /// Replacement of the quad-mask translation, with its own baseline.
+    quad: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -215,10 +225,13 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    let legacy = ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"];
+    for sub in legacy.into_iter().chain(["quad-mask", "heap-2097152/quad-mask"]) {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
-            part(format!("{sub}: none").as_bytes());
+            if legacy.contains(&sub) {
+                part(format!("{sub}: none").as_bytes());
+            }
             continue;
         };
         let mut names: Vec<_> =
@@ -334,7 +347,7 @@ pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+        .map_or(0, |files| files.values().filter(|file| file.baseline.is_none() && file.wide.is_none()).count())
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -394,6 +407,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| key(n, ".baseline").is_some()) {
+            continue; // Read with its container by load().
+        }
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -477,6 +493,11 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
     }
     match load(path) {
         Ok((_, mut variant)) => {
+            if variant.baseline.is_some() != base.baseline.is_some() {
+                *refused += 1;
+                tracing::warn!(file = %path.display(), "{label} shader replacement refused: baseline mode differs");
+                return None;
+            }
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
             variant.heap = base.heap;
@@ -506,13 +527,21 @@ fn compact(
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
-    for file in files.values_mut() {
+    for ((_, stage), file) in files {
         let fname = file
             .path
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        let wide = dir.join("heap-2097152");
+        file.wide = load_variant(&wide.join(&fname), file, "wide", refused).map(Box::new);
+        if *stage == "pixel" && file.baseline.is_some() {
+            file.quad = load_variant(&dir.join("quad-mask").join(&fname), file, "quad mask", refused).map(Box::new);
+            if let Some(wide_file) = file.wide.as_deref_mut() {
+                wide_file.quad = load_variant(&wide.join("quad-mask").join(&fname), wide_file, "wide quad mask", refused)
+                    .map(Box::new);
+            }
+        }
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
@@ -726,6 +755,12 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     if digest_set {
         bytes[4..20].copy_from_slice(&digest);
     }
+    let baseline_path = path.with_extension("baseline");
+    let baseline = match std::fs::read_to_string(&baseline_path) {
+        Ok(text) => Some(blake3::Hash::from_hex(text.trim()).map_err(|e| format!("invalid baseline digest: {e}"))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read baseline digest: {e}")),
+    };
     let file = File {
         path: path.to_owned(),
         bytes,
@@ -736,6 +771,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        baseline,
+        quad: None,
     };
     Ok(((hash, stage), file))
 }
@@ -989,6 +1026,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    if file.baseline.is_some() {
+        return apply_exact(hash, stage, file, host);
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1060,6 +1100,46 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+pub(super) fn exact_pixel(hash: &str) -> bool {
+    file(hash, "pixel").is_some_and(|file| file.baseline.is_some())
+}
+
+pub(super) fn apply_quad(hash: &str, host: &mut HostShader) {
+    if let Some(quad) = file(hash, "pixel").and_then(|file| file.quad.as_deref()) {
+        apply_exact(hash, "pixel", quad, host);
+    }
+}
+
+/// Test overrides of a specific translation preserve its descriptor metadata
+/// and quad mask. Match the full original DXIL and the candidate's interface
+/// parts before swapping the code.
+fn apply_exact(hash: &str, stage: &str, file: &'static File, host: &mut HostShader) -> Option<&'static Path> {
+    if file.baseline != Some(blake3::hash(&host.dxil)) || !same_interface(&host.dxil, &file.bytes) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash, stage, file = %file.path.display(),
+            "shader replacement refused: the baseline digest or container interface differs; the translation is used"
+        );
+        return None;
+    }
+    host.dxil.clone_from(&file.bytes);
+    REPLACED.fetch_add(1, Relaxed);
+    tracing::info!(hash, stage, file = %file.path.display(), "shader replaced with translation interface");
+    Some(&file.path)
+}
+
+fn same_interface(original: &[u8], candidate: &[u8]) -> bool {
+    let (Ok(original), Ok(candidate)) = (Container::parse(original), Container::parse(candidate)) else {
+        return false;
+    };
+    original
+        .parts
+        .iter()
+        .filter(|p| p.fourcc != FourCC::DXIL)
+        .map(|p| (p.fourcc, p.data))
+        .eq(candidate.parts.iter().filter(|p| p.fourcc != FourCC::DXIL).map(|p| (p.fourcc, p.data)))
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -1227,6 +1307,22 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn exact_replacement_allows_new_dxil_with_identical_interface_parts() {
+        // A minimal DXBC envelope with two four-byte parts.
+        let mut original = b"DXBC".to_vec();
+        original.extend_from_slice(&[0; 16]);
+        for word in [1u32, 64, 2, 40, 52] {
+            original.extend_from_slice(&word.to_le_bytes());
+        }
+        original.extend_from_slice(b"PSV0\x04\0\0\0dataDXIL\x04\0\0\0code");
+        let mut candidate = original.clone();
+        candidate[60..64].copy_from_slice(b"next");
+        assert!(super::same_interface(&original, &candidate));
+        candidate[48..52].copy_from_slice(b"more");
+        assert!(!super::same_interface(&original, &candidate));
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
