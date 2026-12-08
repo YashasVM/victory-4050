@@ -449,12 +449,26 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
             close_on(list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
-            if layer.ahead
-                && times()
-                && let Some(host) = crate::host::host()
-            {
-                layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+        }
+    });
+}
+
+/// Stamps every closed `ahead` layer list recorded on this thread that has not
+/// yet been sent with a shared [`Sending::now`] right before their batched
+/// `ExecuteCommandLists` on the graphics queue.
+pub(crate) fn ahead_sent(host: &crate::host::Host) {
+    if !times() {
+        return;
+    }
+    LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        if !layers.iter().any(|l| l.ahead && l.sent.submission == 0) {
+            return;
+        }
+        let sent = Sending::now(host, crate::queues::GRAPHICS);
+        for l in layers.iter_mut() {
+            if l.ahead && l.sent.submission == 0 {
+                l.sent = sent;
             }
         }
     });

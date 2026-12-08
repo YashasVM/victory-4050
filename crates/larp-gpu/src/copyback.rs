@@ -226,8 +226,26 @@ pub(crate) fn behind(
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
+    let compute = last.is_compute();
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    // On a compute queue, skip draining `first` (which may contain graphics
+    // render targets whose layout cannot be transitioned on a compute list)
+    // and defer any graphics-only layout texture back to the next graphics submit.
+    let mut kept = buffers::written(runs, !compute);
+    if compute && !kept.is_empty() {
+        let mut deferred = Vec::new();
+        kept.retain(|(k, copy)| {
+            if crate::barriers::compute_compatible_layout(copy.first_layout()) {
+                true
+            } else {
+                deferred.push((k.clone(), copy.clone()));
+                false
+            }
+        });
+        if !deferred.is_empty() {
+            buffers::not_recorded(&deferred);
+        }
+    }
     // The readback objects the runs' lists wrote, and the check's compares.
     let frame = crate::frame::current();
     let buffer_copies = readbacks::copies(host, runs, number, frame);
