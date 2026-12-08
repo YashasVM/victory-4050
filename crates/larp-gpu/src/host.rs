@@ -7920,7 +7920,7 @@ impl Host {
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
         let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
+            crate::heapfeed::take_for_send(self, number)
         } else {
             None
         };
@@ -7987,13 +7987,14 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
+            if let Some((mut queued, _buffer)) = heap {
+                for q in queued.drain(..) {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
                         retired_up.push(q.buffer);
                     }
                 }
+                crate::heapfeed::recycle_send(queued);
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
@@ -8289,6 +8290,16 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Previous signalled host work and what the card has reached, for
+    /// heapfeed diagnostics under the submission lock. CPU writes would
+    /// also need to account for unsignalled work and range ownership.
+    pub(crate) fn upload_queue_tails(&self) -> ([u64; 2], [u64; 2]) {
+        let signalled = self.signalled.each_ref().map(|f| f.load(Ordering::Acquire));
+        // SAFETY: plain queries on the live graphics and compute fences.
+        let completed = self.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+        (signalled, completed)
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
