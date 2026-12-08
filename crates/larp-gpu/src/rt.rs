@@ -1055,13 +1055,68 @@ where
     (table, offsets, buffers, leases, spans, ranges)
 }
 
-/// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
-/// card address) in the order of the names (the two equal for a structure the title
-/// allocates; the pass puts a prebuilt one's card address in place of its title address),
-/// beside each entry the pool offset of its copy, what a top level built from the table holds
-/// ([`Holds`]), and the copies' ranges.
+/// 64-bit -> 32-bit mixer for bottom-level title addresses (256-byte aligned).
+/// Must match `blas_hash` in [`INSTANCES`] bit-for-bit.
+fn blas_hash(addr: u64) -> u32 {
+    let lo = addr as u32;
+    let hi = (addr >> 32) as u32;
+    let mut h = (lo >> 8) ^ lo.wrapping_mul(0x9E37_79B1) ^ hi.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h
+}
+
+/// Builds a power-of-two open-addressing hash table (`<= 50%` load factor) from
+/// `(title_addr, host_gpu)` pairs in `table` and matching `offsets`.
+/// Returns `(hash_table, hash_offsets, mask, max_probe)`.
+fn build_blas_hash_table(table: &[u64], offsets: &[u32]) -> (Vec<u64>, Vec<u32>, u32, u32) {
+    let entries = offsets.len().min(table.len() / 2);
+    if entries == 0 {
+        return (vec![0u64; 2], vec![NONE], 0, 0);
+    }
+    let slots = (entries.saturating_mul(2)).next_power_of_two().max(16);
+    let mask = (slots - 1) as u32;
+    let mut hash_table = vec![0u64; slots * 2];
+    let mut hash_offsets = vec![NONE; slots];
+    let mut max_probe = 0u32;
+    for i in 0..entries {
+        let title = table[2 * i];
+        let gpu = table[2 * i + 1];
+        if title == 0 {
+            continue;
+        }
+        let mut slot = (blas_hash(title) & mask) as usize;
+        let mut probes = 1u32;
+        loop {
+            let cur = hash_table[2 * slot];
+            if cur == 0 || cur == title {
+                hash_table[2 * slot] = title;
+                hash_table[2 * slot + 1] = gpu;
+                hash_offsets[slot] = offsets[i];
+                max_probe = max_probe.max(probes);
+                break;
+            }
+            slot = (slot + 1) & (slots - 1);
+            probes += 1;
+        }
+    }
+    (hash_table, hash_offsets, mask, max_probe)
+}
+
+/// The bottom levels alive, as a top level's instance pass reads them: an
+/// open-addressing GPU hash table of `(title, host)` pairs (`<= 50%` load
+/// factor, `O(1)` lookup per instance via a single 128-bit `Load4`), beside
+/// each slot the pool offset of its copy, what a top level built from the
+/// table holds ([`Holds`]), and the copies' ranges.
 struct Live {
+    hash_table: Vec<u64>,
+    hash_offsets: Vec<u32>,
+    hash_mask: u32,
+    max_probe: u32,
+    #[cfg(feature = "diagnostics")]
     table: Vec<u64>,
+    #[cfg(feature = "diagnostics")]
     offsets: Vec<u32>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
@@ -1109,11 +1164,18 @@ fn live() -> Arc<Live> {
         });
     let (table, offsets, mut buffers, leases, spans, ranges) = live_parts(items, count);
     drop(m);
+    let (hash_table, hash_offsets, hash_mask, max_probe) = build_blas_hash_table(&table, &offsets);
     // (in the order of the title addresses: the map's)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
     let live = Arc::new(Live {
+        hash_table,
+        hash_offsets,
+        hash_mask,
+        max_probe,
+        #[cfg(feature = "diagnostics")]
         table,
+        #[cfg(feature = "diagnostics")]
         offsets,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
@@ -3419,24 +3481,35 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             continue;
         };
         let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
+        let holds = live.holds.clone();
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let table_bytes = (live.hash_table.len() as u64 * 8).max(16);
+        let table_span = table_bytes.next_multiple_of(256);
+        let offsets_bytes = (live.hash_offsets.len() as u64 * 4).max(16);
+        let Some((base_gpu, base_data)) = l.scratch(table_span + offsets_bytes) else { continue };
+        let table_gpu = base_gpu;
+        let offsets_gpu = base_gpu + table_span;
+        // SAFETY: `table_span + offsets_bytes` of upload memory the list holds; both arrays fit.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                live.hash_table.as_ptr().cast::<u8>(),
+                base_data,
+                live.hash_table.len() * 8,
+            );
+            std::ptr::copy_nonoverlapping(
+                live.hash_offsets.as_ptr().cast::<u8>(),
+                base_data.add(table_span as usize),
+                live.hash_offsets.len() * 4,
+            );
+        }
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
+        count_instances(&job.described, &live.table, &live.offsets);
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, live.hash_mask, bias, live.max_probe];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
@@ -4342,14 +4415,20 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint mask; uint bias; uint max_probe; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
-bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+uint blas_hash(uint2 blas) {
+    uint h = (blas.x >> 8u) ^ (blas.x * 0x9E3779B1u) ^ (blas.y * 0x85EBCA77u);
+    h ^= h >> 16u;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15u;
+    return h;
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -4364,20 +4443,26 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
+        uint slot = blas_hash(blas) & mask;
         bool found = false;
-        if (lo < entries) {
-            uint2 k = table.Load2(16u * lo);
-            found = k.x == blas.x && k.y == blas.y;
+        uint2 host_addr = uint2(0u, 0u);
+        uint found_slot = 0u;
+        for (uint p = 0u; p < max_probe; ++p) {
+            uint4 e = table.Load4(16u * slot);
+            if (e.x == blas.x && e.y == blas.y) {
+                found = true;
+                host_addr = e.zw;
+                found_slot = slot;
+                break;
+            }
+            if (e.x == 0u && e.y == 0u) {
+                break;
+            }
+            slot = (slot + 1u) & mask;
         }
         if (found) {
-            d3.zw = table.Load2(16u * lo + 8u);
-            copy = copies.Load(4u * lo);
+            d3.zw = host_addr;
+            copy = copies.Load(4u * found_slot);
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -5595,6 +5680,92 @@ mod live_parts_tests {
             )
         };
         assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
+        let blob = code.expect("compiled DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn blas_hash_table_matches_exact_lookup_across_multi_region_addresses() {
+        use super::{NONE, blas_hash, build_blas_hash_table};
+
+        // Empty table.
+        let (ht, ho, mask, max_probe) = build_blas_hash_table(&[], &[]);
+        assert_eq!((ht.len(), ho.len(), mask, max_probe), (2, 1, 0, 0));
+
+        // Multi-region 64-bit addresses (arena at 4 GiB + streamed at 128 TiB).
+        let mut table = Vec::new();
+        let mut offsets = Vec::new();
+        let mut expected = std::collections::HashMap::new();
+        for i in 0..1000u64 {
+            let arena_addr = 0x0000_0001_0000_0000u64 + i * 256;
+            let streamed_addr = 0x0000_7FF0_0000_0000u64 + i * 512;
+            let arena_gpu = arena_addr;
+            let streamed_gpu = 0x0000_0002_0000_0000u64 + i * 1024;
+            let off_a = (i as u32) * 16;
+            let off_s = if i % 3 == 0 { NONE } else { 100_000 + (i as u32) * 16 };
+            table.extend_from_slice(&[arena_addr, arena_gpu, streamed_addr, streamed_gpu]);
+            offsets.extend_from_slice(&[off_a, off_s]);
+            expected.insert(arena_addr, (arena_gpu, off_a));
+            expected.insert(streamed_addr, (streamed_gpu, off_s));
+        }
+
+        let (ht, ho, mask, max_probe) = build_blas_hash_table(&table, &offsets);
+        assert!(max_probe > 0 && max_probe < 32, "unexpected max_probe={max_probe}");
+        let lookup = |addr: u64| -> Option<(u64, u32)> {
+            let mut slot = (blas_hash(addr) & mask) as usize;
+            for _ in 0..max_probe {
+                let k = ht[2 * slot];
+                if k == addr {
+                    return Some((ht[2 * slot + 1], ho[slot]));
+                }
+                if k == 0 {
+                    break;
+                }
+                slot = (slot + 1) & (mask as usize);
+            }
+            None
+        };
+
+        for (&addr, &want) in &expected {
+            assert_eq!(lookup(addr), Some(want), "missing {addr:#x}");
+        }
+        // Unmapped addresses must miss cleanly.
+        for miss in [
+            0x0000_0001_FFFF_FF00u64,
+            0x0000_7FF0_FFFF_FF00u64,
+            0x0000_0000_0000_0100u64,
+        ] {
+            assert_eq!(lookup(miss), None, "unexpected hit for {miss:#x}");
+        }
+    }
+
+    #[test]
+    fn instances_hash_shader_compiles_with_d3dcompile() {
+        use super::{D3DCompile, ID3DBlob, INSTANCES, PCSTR, s};
+
+        assert!(INSTANCES.contains("table.Load4(16u * slot)"));
+        assert!(INSTANCES.contains("uint blas_hash(uint2 blas)"));
+
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                INSTANCES.as_ptr().cast(),
+                INSTANCES.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(res.is_ok(), "INSTANCES shader failed to compile: {res:?}");
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);

@@ -64,7 +64,7 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,19 +72,31 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// The type of host queue [`COMPUTE`]: a true hardware async compute queue
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) so compute-queue submissions overlap
+/// graphics work on separate hardware engines instead of context-switching a
+/// second direct queue. Compute lists, preludes, sync/behind lists, and
+/// barriers sanitize graphics-only states/stages before recording on it.
+/// The waits between the queues are fence waits, which a compute queue takes
+/// as they are.
+pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+
+/// Whether compute-queue submissions run on the dedicated hardware async
+/// compute queue (requires `!one_queue()` and deferred/late execution).
+pub(crate) fn async_compute() -> bool {
+    !one_queue() && crate::host::late()
+}
+
+/// Whether a title command list of `kind` (`D3D12_COMMAND_LIST_TYPE`: 2 compute)
+/// should be backed by a `D3D12_COMMAND_LIST_TYPE_COMPUTE` host list.
+pub(crate) fn is_compute_kind(kind: u32) -> bool {
+    kind == 2 && async_compute()
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one_queue() { COMPUTE } else { GRAPHICS }
+    if is_compute_kind(kind) { COMPUTE } else { GRAPHICS }
 }
 
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
@@ -457,7 +469,8 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{COMPUTE_TYPE, parse_one_queue};
+    use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -466,5 +479,10 @@ mod tests {
         assert!(!parse_one_queue(None));
         assert!(!parse_one_queue(Some("0 ")));
         assert!(!parse_one_queue(Some("true")));
+    }
+
+    #[test]
+    fn compute_queue_uses_true_hardware_compute_type() {
+        assert_eq!(COMPUTE_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE);
     }
 }

@@ -445,9 +445,9 @@ pub(crate) fn forget(resource: usize) {
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
-/// runs' lists moved into a write state, and each asked for since the last
-/// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
+/// runs' lists moved into a write state, and (when `take_first` is true) each
+/// asked for since the last submission with a host copy already made.
+pub(super) fn written(runs: &[&HostList], take_first: bool) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     let any_first = {
         let kepts = kept();
@@ -463,7 +463,7 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
                 }
             }
         }
-        !kepts.first.is_empty()
+        take_first && !kepts.first.is_empty()
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
