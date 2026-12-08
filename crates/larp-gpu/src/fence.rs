@@ -3,8 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -28,15 +28,33 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
-    /// Signalled whenever [`set`] publishes a new fence value so null-event
-    /// blocking callers of `SetEventOnCompletion` wake without lost signals.
+    /// The title can write this fence as a GPU label after asking for its address.
+    address_exposed: AtomicBool,
+    waiters: Mutex<Waiters>,
+    /// Wakes null-event callers when their waits have completed.
     changed: Condvar,
-    /// Null-event callers inside the wait on `changed`, so tests can tell
-    /// when a waiter has blocked. Changed only while holding `waiters`.
-    #[cfg(test)]
-    blocked: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct Waiters {
+    /// Events to set once the value reaches theirs (handles as integers).
+    events: Vec<(u64, usize)>,
+    /// Null-event waits latch completion even if a later signal rewinds the fence.
+    blocking: Vec<(u64, Arc<AtomicBool>)>,
+}
+
+impl Waiters {
+    fn reach_blocking(&mut self, value: u64) -> bool {
+        let before = self.blocking.len();
+        self.blocking.retain(|(wanted, reached)| {
+            if *wanted > value {
+                return true;
+            }
+            reached.store(true, Ordering::Relaxed);
+            false
+        });
+        self.blocking.len() != before
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -56,10 +74,9 @@ pub(crate) extern "system" fn create(
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
         flags,
-        waiters: Mutex::new(Vec::new()),
+        address_exposed: AtomicBool::new(false),
+        waiters: Mutex::new(Waiters::default()),
         changed: Condvar::new(),
-        #[cfg(test)]
-        blocked: std::sync::atomic::AtomicUsize::new(0),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -90,24 +107,27 @@ pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
 impl Fence {
-    /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
-    /// with a null event handle). Invokes `settle` once without holding
-    /// `self.waiters` when `value` has not been reached yet, then waits on
-    /// `self.changed` under `self.waiters` so signals from [`set`] cannot be lost.
-    fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
+    fn wait_null_event(&self, value: u64) -> HRESULT {
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         if self.value.load(Ordering::Acquire) >= value {
             return S_OK;
         }
-        settle();
-        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(test)]
-        self.blocked.fetch_add(1, Ordering::Relaxed);
+        let reached = Arc::new(AtomicBool::new(false));
+        waiters.blocking.push((value, Arc::clone(&reached)));
+        if self.address_exposed.load(Ordering::Acquire) {
+            // Direct label writes do not call `set`. Preserve the drain for
+            // those fences, and register before it so a signal cannot be lost.
+            drop(waiters);
+            crate::host::settle_for_fence();
+            waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if waiters.reach_blocking(self.value.load(Ordering::Acquire)) {
+                self.changed.notify_all();
+            }
+        }
         let _waiters = self
             .changed
-            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+            .wait_while(waiters, |_| !reached.load(Ordering::Relaxed))
             .unwrap_or_else(|e| e.into_inner());
-        #[cfg(test)]
-        self.blocked.fetch_sub(1, Ordering::Relaxed);
         S_OK
     }
 }
@@ -116,21 +136,14 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
-        return fence.wait_null_event_with(value, || {
-            // With submissions sent to the card and not waited for
-            // (`crate::host::late`) the signal may be behind them: settle
-            // them without holding `fence.waiters` before blocking.
-            if crate::host::late() {
-                crate::host::settle_for_fence();
-            }
-        });
+        return fence.wait_null_event(value);
     }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
         set_event(event as usize);
         return S_OK;
     }
-    waiters.push((value, event as usize));
+    waiters.events.push((value, event as usize));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -140,8 +153,8 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    crate::framewaits::reached(this as usize, value);
-    waiters.retain(|&(wanted, event)| {
+    let wake = waiters.reach_blocking(value);
+    waiters.events.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
             set_event(event);
@@ -150,8 +163,11 @@ pub(crate) fn set(this: This, value: u64) {
         }
         !reached
     });
+    crate::framewaits::reached(this as usize, value);
     drop(waiters);
-    fence.changed.notify_all();
+    if wake {
+        fence.changed.notify_all();
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
@@ -165,7 +181,9 @@ extern "system" fn creation_flags(this: This) -> u32 {
 }
 /// Where the value lives (GPU addresses are CPU addresses).
 extern "system" fn gpu_address(this: This) -> u64 {
-    (&raw const fence(this).value) as u64
+    let fence = fence(this);
+    fence.address_exposed.store(true, Ordering::Release);
+    (&raw const fence.value) as u64
 }
 
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
@@ -186,7 +204,6 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
@@ -208,17 +225,14 @@ mod tests {
             self.0
         }
 
-        /// Waits until exactly `count` null-event callers are blocked in the
-        /// fence's wait. Read under `waiters`, which a caller holds from
-        /// counting itself until the wait releases it, so each one counted
-        /// is waiting on `changed`. The first such call makes the host
-        /// device first (see [`HANG_GUARD`]).
+        /// Waits until exactly `count` ordinary null-event callers are registered.
+        /// They release `waiters` when they block on `changed`.
         fn wait_until_blocked(&self, count: usize) {
             let fence = fence(self.0);
             let start = std::time::Instant::now();
             loop {
                 let waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-                let blocked = fence.blocked.load(Ordering::Relaxed);
+                let blocked = waiters.blocking.len();
                 drop(waiters);
                 if blocked == count {
                     return;
@@ -238,12 +252,8 @@ mod tests {
         }
     }
 
-    /// How long a waiter may take to return once its value is reached
-    /// before the test calls it hung. Only a guard against a hang: the
-    /// first null-event wait in the process makes the host device
-    /// (`crate::host::settle_for_fence`), which a loaded runner has taken
-    /// seconds for, so no test asserts how soon a waiter returns.
-    const HANG_GUARD: Duration = Duration::from_secs(120);
+    /// Bounds test hangs without asserting a wakeup latency.
+    const HANG_GUARD: Duration = Duration::from_secs(10);
 
     /// A thread blocked in `SetEventOnCompletion(target, NULL)`.
     struct Waiter {
@@ -339,34 +349,44 @@ mod tests {
 
     #[test]
     fn null_event_does_not_lose_signal_between_initial_check_and_wait() {
-        // Exercises the window between the initial unlocked check and entering
-        // `Condvar::wait` (including confirming `settle` runs without holding
-        // `waiters`, so calling `set` inside or concurrently with `settle`
-        // cannot deadlock or lose the wakeup).
         let f = Arc::new(TestFence::new(0));
-        let settle_calls = AtomicUsize::new(0);
-        let ptr = f.ptr();
-        let hr = fence(ptr).wait_null_event_with(7, || {
-            settle_calls.fetch_add(1, Ordering::Relaxed);
-            set(ptr, 7);
-        });
-        assert_eq!(hr, S_OK);
-        assert_eq!(settle_calls.load(Ordering::Relaxed), 1);
-
-        // Repeated concurrent check-to-wait stress rounds: signaller races
-        // directly against the waiter entering `wait_null_event_with`.
+        // The signal can race with both registration and blocking.
         for round in 1..=64u64 {
             let target = 10 + round;
             let f_s = Arc::clone(&f);
             let signaller = std::thread::spawn(move || {
                 set(f_s.ptr(), target);
             });
-            let hr = fence(f.ptr()).wait_null_event_with(target, || {
-                std::thread::yield_now();
-            });
-            assert_eq!(hr, S_OK);
+            Waiter::spawn(&f, target).assert_returns_ok();
             signaller.join().unwrap();
         }
+    }
+
+    #[test]
+    fn null_event_completion_survives_a_fence_rewind() {
+        let f = Arc::new(TestFence::new(0));
+        let waiting = Waiter::spawn(&f, 5);
+        f.wait_until_blocked(1);
+        set(f.ptr(), 5);
+        set(f.ptr(), 0);
+        waiting.assert_returns_ok();
+        assert_eq!(completed(f.ptr()), 0);
+
+        let later = Waiter::spawn(&f, 5);
+        f.wait_until_blocked(1);
+        later.assert_blocked();
+        set(f.ptr(), 5);
+        later.assert_returns_ok();
+    }
+
+    #[test]
+    fn gpu_address_marks_the_fence_as_available_for_label_writes() {
+        let f = TestFence::new(5);
+        let state = fence(f.ptr());
+        assert!(!state.address_exposed.load(Ordering::Acquire));
+        assert_eq!(gpu_address(f.ptr()), (&raw const state.value) as u64);
+        assert!(state.address_exposed.load(Ordering::Acquire));
+        assert_eq!(set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()), S_OK);
     }
 
     #[test]

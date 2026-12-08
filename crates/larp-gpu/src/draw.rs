@@ -1829,11 +1829,18 @@ pub(crate) fn drawn() -> u64 {
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
 static FRAME: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+static FRAME_TRACE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "diagnostics")]
+const FRAME_TRACE_LIMIT: usize = 256;
 
 /// The draws traced since the last call.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn take_frame() -> Vec<String> {
-    std::mem::take(&mut *FRAME.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    let traces = std::mem::take(&mut *frame);
+    FRAME_TRACE_FULL.store(false, Ordering::Relaxed);
+    traces
 }
 
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
@@ -6600,6 +6607,9 @@ impl State {
         }
         let listed = crate::capture::listed(crate::queue::presented() + 1);
         let logged = listed || TRACED.fetch_add(1, Ordering::Relaxed) < 64;
+        if !logged && FRAME_TRACE_FULL.load(Ordering::Relaxed) {
+            return;
+        }
         let targets: Vec<String> = self
             .targets
             .iter()
@@ -6624,8 +6634,11 @@ impl State {
             tracing::debug!("draw {line}");
         }
         let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
-        if frame.len() < 256 {
+        if frame.len() < FRAME_TRACE_LIMIT {
             frame.push(line);
+            if frame.len() == FRAME_TRACE_LIMIT {
+                FRAME_TRACE_FULL.store(true, Ordering::Relaxed);
+            }
         }
     }
 

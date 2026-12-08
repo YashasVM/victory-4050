@@ -4865,7 +4865,8 @@ impl Drop for Deferred {
 /// 4. a queue stands at a wait for a memory value that no flight's
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
-/// 5. the title blocks on a fence without an event;
+/// 5. the title blocks without an event on a fence whose GPU address it
+///    can write directly;
 /// 6. the flights hold [`LATE_MOST`] host lists: it waits until there are
 ///    fewer, not until there are none.
 ///
@@ -5046,14 +5047,22 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// The first unfinished flight's index, queue, and fence. Everything
-/// ahead of it can land, including writes and signals after earlier
-/// flights, regardless of which queue those flights ran on.
-fn first_unfinished(line: &[Late], completed: [u64; 2]) -> Option<(usize, usize, u64)> {
-    line.iter().enumerate().find_map(|(i, item)| match item {
-        Late::Run(flight) if flight.fence > completed[flight.queue] => Some((i, flight.queue, flight.fence)),
-        _ => None,
-    })
+/// The ready FIFO prefix, or the host fence the relay has to wait for.
+/// Finish a batch after a title signal so copybacks from subsequent flights
+/// cannot hold up that signal. Consecutive writes and signals still land together.
+fn relay_batch(line: &[Late], completed: [u64; 2]) -> Result<usize, (usize, u64)> {
+    let mut signal = false;
+    for (i, item) in line.iter().enumerate() {
+        match item {
+            Late::Run(_) if signal => return Ok(i),
+            Late::Run(flight) if flight.fence > completed[flight.queue] => {
+                return if i == 0 { Err((flight.queue, flight.fence)) } else { Ok(i) };
+            }
+            Late::Signal(..) => signal = true,
+            _ => {}
+        }
+    }
+    Ok(line.len())
 }
 
 #[test]
@@ -5078,21 +5087,31 @@ fn relay_lands_only_the_completed_fifo_prefix() {
         run(0, 3),
         Late::Write(1, crate::queue::Written::Value(2), 8, 3),
         Late::Signal(3, 4),
+        Late::Signal(7, 8),
         run(1, 7),
         Late::Signal(5, 6),
         run(0, 4),
     ];
-    assert_eq!(first_unfinished(&line, [2, 7]), Some((0, 0, 3)));
-    let (n, queue, fence) = first_unfinished(&line, [4, 6]).unwrap();
-    assert_eq!((n, queue, fence), (3, 1, 7));
+    assert_eq!(relay_batch(&line, [2, 7]), Err((0, 3)));
+    assert_eq!(relay_batch(&line, [4, 6]), Ok(4));
+    // The signal does not wait for the copybacks of even a completed later flight.
+    let n = relay_batch(&line, [4, 7]).unwrap();
+    assert_eq!(n, 4);
     {
         let mut landed = line.drain(..n);
         assert!(matches!(landed.next(), Some(Late::Run(_))));
         assert!(matches!(landed.next(), Some(Late::Write(1, crate::queue::Written::Value(2), 8, 3))));
         assert!(matches!(landed.next(), Some(Late::Signal(3, 4))));
+        assert!(matches!(landed.next(), Some(Late::Signal(7, 8))));
     }
-    assert_eq!(first_unfinished(&line, [4, 6]), Some((0, 1, 7)));
-    assert_eq!(first_unfinished(&line, [4, 7]), None);
+    assert_eq!(relay_batch(&line, [4, 6]), Err((1, 7)));
+    assert_eq!(relay_batch(&line, [4, 7]), Ok(2));
+    assert_eq!(relay_batch(&line[2..], [4, 7]), Ok(1));
+
+    let unmarked = [run(0, 3), run(1, 7), run(0, 4)];
+    assert_eq!(relay_batch(&unmarked, [4, 6]), Ok(1));
+    assert_eq!(relay_batch(&unmarked, [4, 7]), Ok(3));
+    assert_eq!(relay_batch(&[Late::Signal(7, 8), run(0, 3)], [0, 0]), Ok(1));
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6593,14 +6612,14 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, current| {
+        if next.0 <= current.1 {
+            current.1 = current.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    *ranges = out;
+    });
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -6610,14 +6629,24 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    ranges.dedup_by(|next, current| {
+        if next.0 == current.0 && next.1 <= current.2 {
+            current.2 = current.2.max(next.2);
+            true
+        } else {
+            false
         }
-    }
-    *ranges = out;
+    });
+}
+
+#[test]
+fn flight_ranges_merge_in_place_without_combining_aliased_copies() {
+    let mut ranges = vec![(2, 6), (12, 18)];
+    join_ranges(&mut ranges, [(7, 10), (5, 8), (3, 4), (11, 11)]);
+    assert_eq!(ranges, [(2, 10), (12, 18)]);
+    let mut copies = vec![(1, 2, 6), (2, 3, 8)];
+    join_copy_ranges(&mut copies, [(1, 6, 9), (1, 5, 7), (2, 5, 9), (3, 5, 5)]);
+    assert_eq!(copies, [(1, 2, 9), (2, 3, 9)]);
 }
 
 /// Whether anything is in the air.
@@ -7056,10 +7085,9 @@ fn relay_worker() {
                 }
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = match first_unfinished(&line.line, completed) {
-                    Some((0, queue, fence)) => break Err((queue, fence)),
-                    Some((n, ..)) => n,
-                    None => line.line.len(),
+                let n = match relay_batch(&line.line, completed) {
+                    Ok(n) => n,
+                    Err(wait) => break Err(wait),
                 };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -8948,11 +8976,10 @@ impl Host {
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
         let air = self
-            .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
+            .flights(crate::queues::COMPUTE, 0, true, |flights, _| {
+                let latest = flights.last()?.0;
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
+                for (_, t) in flights {
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
                             t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
@@ -9837,7 +9864,10 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => {
+                    crate::fence::set(fence as crate::object::This, value);
+                    crate::framewaits::relay_published(landing);
+                }
             }
         }
         if last > 0 {
@@ -10239,10 +10269,22 @@ impl Host {
     /// fence value is above `floor`, oldest first, each with what it
     /// touches (`None`: not known), given to `f` under the line's lock,
     /// with the value of `of`'s fence the other queue was told to wait for
-    /// so far ([`Host::order`]). `None` if there are none.
-    fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+    /// so far ([`Host::order`]). Uploads set `skip_waited` to avoid building
+    /// touch data for flights they already follow. `None` if there are no
+    /// eligible flights.
+    fn flights<R>(
+        &self,
+        of: usize,
+        floor: u64,
+        skip_waited: bool,
+        f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R,
+    ) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
+        let floor = if skip_waited { floor.max(waited) } else { floor };
+        if latest <= floor {
+            return None;
+        }
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
         let floor = floor.max(done);
@@ -10273,10 +10315,9 @@ impl Host {
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-            let latest = live.last()?.0;
-            Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
+        let decided = self.flights(crate::queues::COMPUTE, 0, true, |flights, _| {
+            let latest = flights.last()?.0;
+            Some((latest, flights.iter().any(|(_, t)| t.is_none_or(&touches))))
         });
         if let Some(Some((latest, named))) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
@@ -10389,7 +10430,7 @@ impl Host {
     fn graphics_lists(&self, g: &Touch, floor: u64) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let Some((shared, untold)) =
-            self.flights(COMPUTE, floor, |flights, waited| across(GRAPHICS, g, flights, waited, floor))
+            self.flights(COMPUTE, floor, false, |flights, waited| across(GRAPHICS, g, flights, waited, floor))
         else {
             return;
         };
@@ -10433,7 +10474,9 @@ impl Host {
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         let mut found = [0; 2];
-        if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
+        if let Some((shared, untold)) =
+            self.flights(GRAPHICS, floor, false, |flights, waited| across(COMPUTE, c, flights, waited, floor))
+        {
             raise(shared, crate::queues::WHY_SHARED);
             if let Some((latest, textures)) = untold {
                 raise(latest, crate::queues::WHY_UNTOLD);
@@ -10525,26 +10568,28 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
+            if !sent.back.is_empty() || !sent.backs.is_empty() || !sent.closed.is_empty() {
+                join_ranges(
+                    written,
+                    sent.back
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.iter().copied())
+                        .chain(sent.backs.iter().copied())
+                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                );
+                join_copy_ranges(
+                    by_copy,
+                    sent.back
+                        .iter()
+                        .flat_map(|(shadow, ranges)| {
+                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                            ranges.iter().map(move |&(a, b)| (owner, a, b))
+                        })
+                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+                        .chain(closed_in_line(&sent.closed)),
+                );
+                in_air_changed(written, by_copy);
+            }
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,

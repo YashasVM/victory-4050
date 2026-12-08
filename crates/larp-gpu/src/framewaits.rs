@@ -23,11 +23,9 @@
 //! whether a pool runs out in a frame at all.
 //!
 //! When in the frame its threads work is told by what they call: the draws
-//! they record and the submissions they make, by the millisecond since the
-//! present before ([`happened`]). A stretch of the frame with neither is
-//! one in which the title records nothing and submits nothing. What its
-//! threads do otherwise is theirs, and is in the sampled profile's shares
-//! of a processor by thread.
+//! they begin recording and the submissions they make, by the millisecond
+//! since the preceding Present call began ([`happened`]). The histogram
+//! measures call entry and does not include every kind of recording work.
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
@@ -69,7 +67,7 @@ const NAMES: [&str; CALLS] = [
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum Then {
-    /// A draw or dispatch recorded.
+    /// A draw, mesh dispatch, or indirect execute began recording.
     Draw,
     /// An `ExecuteCommandLists` begun.
     Execute,
@@ -108,6 +106,20 @@ static IN: [[AtomicU64; 3]; CALLS] = [const { [const { AtomicU64::new(0) }; 3] }
 /// Since the last report: waits for a frame event that slept, and their
 /// microseconds asleep.
 static SLEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Signals published by the relay, total time from start of landing, and
+/// the longest such interval. This excludes the wait for the FIFO prefix
+/// to finish on the GPU and includes any copybacks in that landing.
+static RELAY_PUBLISHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn relay_published(landing: Instant) {
+    if crate::cardzones::times() {
+        let us = landing.elapsed().as_micros() as u64;
+        RELAY_PUBLISHED[0].fetch_add(1, Relaxed);
+        RELAY_PUBLISHED[1].fetch_add(us, Relaxed);
+        RELAY_PUBLISHED[2].fetch_max(us, Relaxed);
+    }
+}
 
 thread_local! {
     /// Whether this thread is inside a call counted here: a call of the
@@ -321,11 +333,21 @@ pub(crate) fn report(frames: f64) {
         counts.iter().map(|&n| format!("{:.decimals$}", n as f64 / frames)).collect::<Vec<_>>().join(" ")
     };
     let (draws, executes) = (by_ms(Then::Draw, 0), by_ms(Then::Execute, 1));
-    if !draws.is_empty() {
+    if !draws.is_empty() || !executes.is_empty() {
         tracing::info!(
-            "the title's frame by the millisecond after its present (LARP_CARD_TIMES), per frame over {frames:.0} frames, \
-             from the first millisecond on (the {SLICES}th has all that came later): draws and dispatches recorded: {draws}; \
+            "the title's frame by the millisecond since Present began (LARP_CARD_TIMES), per frame over {frames:.0} frames, \
+             from the first millisecond on (the {SLICES}th has all that came later): draw, mesh, and indirect calls begun: {draws}; \
              ExecuteCommandLists begun: {executes}",
+        );
+    }
+    let [published, published_us, longest] = RELAY_PUBLISHED.each_ref().map(|c| c.swap(0, Relaxed));
+    if published > 0 {
+        tracing::info!(
+            "title fences published by the relay (LARP_CARD_TIMES): {:.1} per frame, from landing start to publication \
+             {:.2} ms on average, {:.2} ms at most",
+            published as f64 / frames,
+            published_us as f64 / 1e3 / published as f64,
+            longest as f64 / 1e3,
         );
     }
     let calls: Vec<String> = IN
