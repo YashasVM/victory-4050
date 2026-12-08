@@ -546,6 +546,9 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
+static GRAPHICS_UPLOADS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -641,6 +644,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod feed_uploads;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -1041,6 +1045,16 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [lists, copies, dispatches, bytes] = GRAPHICS_UPLOADS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+    if lists != 0 && crate::cardzones::times() {
+        tracing::info!(
+            "graphics queue uploads per frame: {:.1} lists, {:.1} copies, {:.1} scatter dispatches, {:.2} MB",
+            lists as f64 / frames,
+            copies as f64 / frames,
+            dispatches as f64 / frames,
+            bytes as f64 / (1e6 * frames),
+        );
+    }
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -7936,9 +7950,9 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into one batch.
     /// If pieces need a tile-mapping wait, heap and owned-buffer copies go first.
-    fn small_and_heap_send(&self, number: u64) {
+    fn small_and_heap_send(&self, number: u64, batch_pieces: bool) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
+        let pieces = if batch_pieces { crate::pieces::take() } else { Vec::new() };
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -7948,7 +7962,7 @@ impl Host {
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
         let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
+            crate::heapfeed::take_for_send(self, number)
         } else {
             None
         };
@@ -7991,13 +8005,24 @@ impl Host {
                 }
             }
             let tiles = if pieces.is_empty() { None } else { self.pending_tile_wait() };
-            send_copy_batch(
-                &copies,
-                pieces.len(),
-                tiles,
-                |batch| self.copy_send_refs(number, batch),
-                |value| self.wait_for_tiles(value),
-            );
+            if let Some(scatter) = feed_uploads::mode() {
+                let (pieces, uploads) = copies.split_at(pieces.len());
+                if let Some(value) = tiles {
+                    self.wait_for_tiles(value);
+                }
+                self.copy_send_refs(number, pieces);
+                if !uploads.is_empty() {
+                    self.graphics_uploads(number, uploads, scatter);
+                }
+            } else {
+                send_copy_batch(
+                    &copies,
+                    pieces.len(),
+                    tiles,
+                    |batch| self.copy_send_refs(number, batch),
+                    |value| self.wait_for_tiles(value),
+                );
+            }
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -8015,13 +8040,14 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
+            if let Some((mut queued, _buffer)) = heap {
+                for q in queued.drain(..) {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
                         retired_up.push(q.buffer);
                     }
                 }
+                crate::heapfeed::recycle_send(queued);
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
@@ -8077,6 +8103,48 @@ impl Host {
             retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// Under the submission lock. Earlier graphics work finishes in FIFO
+    /// order, and earlier compute work must finish even when its bindless
+    /// reads are invisible to Touch. sends_signal publishes the upload
+    /// fence to later compute submissions before any of their lists run.
+    fn graphics_uploads(&self, number: u64, copies: &[CopyRef<'_>], scatter: bool) {
+        use crate::queues::{COMPUTE, GRAPHICS, WHY_SEND};
+        let _zone = larp_tracy::zone!("graphics_uploads");
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no graphics list for buffer uploads"));
+        };
+        let recorded = crate::submitzones::host(|| -> windows::core::Result<_> {
+            crate::cardzones::layer(&list, true, "layer: graphics buffer uploads");
+            // SAFETY: this is a new recording on an idle allocator, with
+            // sources and destinations kept through the submission.
+            let counts = unsafe { feed_uploads::record(self, &list, copies, scatter) };
+            crate::cardzones::layer_close(&list);
+            // SAFETY: this thread owns the recording.
+            unsafe { list.Close()? };
+            Ok((list.cast::<ID3D12CommandList>()?, counts))
+        });
+        let (closed, ([copy_count, dispatch_count, bytes], table)) =
+            recorded.unwrap_or_else(|e| fail(format_args!("graphics buffer uploads could not be recorded ({e})")));
+        let async_compute = !crate::queues::one_queue();
+        if async_compute {
+            self.order(GRAPHICS, self.signalled[COMPUTE].load(Ordering::Acquire), WHY_SEND);
+        }
+        // SAFETY: a closed direct list, sent separately so its buffer
+        // accesses finish before the ExecuteCommandLists of its consumers.
+        unsafe { self.queues[GRAPHICS].ExecuteCommandLists(&[Some(closed)]) };
+        if let Some((table, bytes)) = table {
+            retire_release(bytes, table);
+        }
+        if async_compute {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
+        self.card_sent(GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+        for (sum, value) in GRAPHICS_UPLOADS.iter().zip([1, copy_count, dispatch_count, bytes]) {
+            sum.fetch_add(value, Ordering::Relaxed);
+        }
     }
 
     fn small_send(&self, number: u64) {
@@ -8317,6 +8385,16 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Previous signalled host work and what the card has reached, for
+    /// heapfeed diagnostics under the submission lock. CPU writes would
+    /// also need to account for unsignalled work and range ownership.
+    pub(crate) fn upload_queue_tails(&self) -> ([u64; 2], [u64; 2]) {
+        let signalled = self.signalled.each_ref().map(|f| f.load(Ordering::Acquire));
+        // SAFETY: plain queries on the live graphics and compute fences.
+        let completed = self.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+        (signalled, completed)
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -11061,7 +11139,8 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
-        if !crate::perf_flags::opt_copy_batch() {
+        let batch_pieces = crate::perf_flags::opt_copy_batch();
+        if !batch_pieces {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
@@ -11105,8 +11184,8 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
+        if batch_pieces || feed_uploads::mode().is_some() {
+            self.small_and_heap_send(this_submission, batch_pieces);
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);

@@ -16,6 +16,12 @@
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
 //!
+//! The placed buffer also backs those GPU writes and the heap-wide view at
+//! a fixed descriptor slot. A GPU_UPLOAD replacement would need to split
+//! storage and its views, and prove that each mapped write is disjoint
+//! from accesses in flight on both host queues. A title announcement
+//! carries a snapshot boundary; it carries no host fence for the range.
+//!
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
@@ -286,6 +292,12 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    // The submission lock serializes drains. Each submitting thread can
+    // lend the feed its previous batch's allocation without another lock.
+    static SEND_SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -1677,6 +1689,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    queue_tail_line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1690,18 +1703,47 @@ static LIE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 const LIE_NEAR: u64 = 64;
 const LIE_CLOSE: u64 = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueTails {
+    Reached,
+    Graphics,
+    Compute,
+    Both,
+    DeviceRemoved,
+}
+
+impl QueueTails {
+    fn sample(signalled: [u64; 2], completed: [u64; 2]) -> Self {
+        if completed.contains(&u64::MAX) {
+            return Self::DeviceRemoved;
+        }
+        use crate::queues::{COMPUTE, GRAPHICS};
+        match (completed[GRAPHICS] < signalled[GRAPHICS], completed[COMPUTE] < signalled[COMPUTE]) {
+            (false, false) => Self::Reached,
+            (true, false) => Self::Graphics,
+            (false, true) => Self::Compute,
+            (true, true) => Self::Both,
+        }
+    }
+}
+
+// Per queue-tail outcome: batches and staged bytes (before copy planning).
+static TAILS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
 /// Counts how the copies of one send lie in the card buffer ([`LIE`]), for
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
+fn lie(queued: &[Queued], tails: QueueTails) {
     let mut order: Vec<&Queued> = queued.iter().collect();
     order.sort_unstable_by_key(|q| q.at);
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
     // The copy before that reaches furthest.
     let mut reach: Option<&Queued> = None;
+    let mut bytes = 0;
     for q in order {
+        bytes += q.len;
         if let Some(r) = reach {
             let end = r.at + r.len;
             match q.at.checked_sub(end) {
@@ -1723,6 +1765,8 @@ fn lie(queued: &[Queued]) {
     for (sum, n) in LIE.iter().zip(counts) {
         sum.fetch_add(n, Ordering::Relaxed);
     }
+    TAILS[tails as usize][0].fetch_add(1, Ordering::Relaxed);
+    TAILS[tails as usize][1].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// Behind [`line`], where sends were counted ([`lie`]).
@@ -1747,6 +1791,29 @@ fn lie_line(frames: f64) {
     );
 }
 
+fn queue_tail_line(frames: f64) {
+    let tails = TAILS.each_ref().map(|pair| pair.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames));
+    if tails.iter().flatten().all(|&count| count == 0.0) {
+        return;
+    }
+    let [[reached, rbytes], [graphics, gbytes], [compute, cbytes], [both, bbytes], [removed, dbytes]] = tails;
+    tracing::info!(
+        "the fed graphics heap at upload drain, batches per frame (staged MB), by outstanding signalled host queue work: \
+         neither {:.1} ({:.2}), graphics {:.1} ({:.2}), compute {:.1} ({:.2}), both {:.1} ({:.2}), \
+         device removed {:.1} ({:.2})",
+        reached,
+        rbytes / 1e6,
+        graphics,
+        gbytes / 1e6,
+        compute,
+        cbytes / 1e6,
+        both,
+        bbytes / 1e6,
+        removed,
+        dbytes / 1e6,
+    );
+}
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -1754,14 +1821,15 @@ pub(crate) fn queued() -> bool {
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+pub(crate) fn take_for_send(host: &crate::host::Host, number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
+        let spare = SEND_SPARE.with(|spare| std::mem::take(&mut *spare.borrow_mut()));
+        let queued = std::mem::replace(&mut feed.queued, spare);
         for q in &queued {
             feed.staging.taken(q.arena, q.pieces, number);
         }
@@ -1769,9 +1837,16 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         (queued, heap.shadow.buffer.clone())
     };
     if crate::cardzones::times() {
-        lie(&queued);
+        let (signalled, completed) = host.upload_queue_tails();
+        lie(&queued, QueueTails::sample(signalled, completed));
     }
     Some((queued, buffer))
+}
+
+/// Recycle only the allocation, once each source has been released or retired.
+pub(crate) fn recycle_send(queued: Vec<Queued>) {
+    debug_assert!(queued.is_empty());
+    SEND_SPARE.with(|spare| *spare.borrow_mut() = queued);
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1779,22 +1854,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return;
-        }
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, q.pieces, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    let Some((mut queued, buffer)) = take_for_send(host, number) else { return };
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
@@ -1811,16 +1871,29 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
+    for q in queued.drain(..) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
     }
+    recycle_send(queued);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_queue_tails_require_both_host_fences_to_reach_their_signals() {
+        let signalled = [7, 4];
+        assert_eq!(QueueTails::sample([0, 0], [0, 0]), QueueTails::Reached);
+        assert_eq!(QueueTails::sample(signalled, [7, 4]), QueueTails::Reached);
+        assert_eq!(QueueTails::sample(signalled, [6, 4]), QueueTails::Graphics);
+        assert_eq!(QueueTails::sample(signalled, [7, 3]), QueueTails::Compute);
+        assert_eq!(QueueTails::sample(signalled, [6, 3]), QueueTails::Both);
+        assert_eq!(QueueTails::sample(signalled, [u64::MAX, 4]), QueueTails::DeviceRemoved);
+        assert_eq!(QueueTails::sample(signalled, [7, u64::MAX]), QueueTails::DeviceRemoved);
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
