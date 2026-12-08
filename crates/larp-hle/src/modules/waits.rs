@@ -1,4 +1,4 @@
-//! The title's `Sleep`, passed to the host with the call's place in the
+//! The title's `Sleep`, timed with the call's place in the
 //! title noted for the frame's waits (`larp_gpu::framewaits`): its
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
@@ -33,9 +33,15 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    larp_gpu::framewaits::title_sleep(place, ms, || {
+        if ms == 1 {
+            // Rust uses a high-resolution waitable timer on supported Windows
+            // versions and falls back to Sleep when the timer is unavailable.
+            std::thread::sleep(Duration::from_millis(1));
+        } else {
+            // SAFETY: plain wait. This preserves Sleep(0) and INFINITE.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+        }
     });
 }
 

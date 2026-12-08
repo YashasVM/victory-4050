@@ -198,7 +198,7 @@ pub fn title() -> Title {
 /// and Windows 11 drops that request while the window is hidden unless the
 /// process opts out. Process-wide, for the whole run.
 pub fn use_console_timers() {
-    use windows_sys::Win32::Media::timeBeginPeriod;
+    use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
@@ -210,13 +210,29 @@ pub fn use_console_timers() {
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
+    let keep_result = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
+        )
+    };
+    if keep_result == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "could not disable Windows timer-resolution throttling");
+    } else {
+        tracing::info!("disabled Windows timer-resolution throttling for the title process");
+    }
+
+    // SAFETY: the one-millisecond request remains active for the process lifetime.
+    let period_result = unsafe { timeBeginPeriod(1) };
+    if period_result == TIMERR_NOERROR {
+        tracing::info!("Windows accepted the title process's 1 ms timer-resolution request");
+    } else {
+        tracing::warn!(
+            period_result,
+            "Windows rejected the title process's 1 ms timer-resolution request"
         );
-        timeBeginPeriod(1);
     }
 }
