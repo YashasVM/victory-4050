@@ -3917,6 +3917,25 @@ struct Entry {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    /// Cached overlap state for [`barrier_copy`]: `0` = unknown, `1` = no
+    /// overlapping entry in `BUFFERS`, `2` = overlaps another entry. Read and
+    /// populated under `BUFFERS` read lock; cleared (`0`) under `BUFFERS` write
+    /// lock only for entries whose span overlaps an inserted/removed range.
+    barrier_overlap: AtomicU8,
+}
+
+/// Clears cached `barrier_overlap` only for entries in `map` that overlap
+/// `[from, to)`, so unrelated streaming inserts/removals never invalidate the
+/// steady-state GPU-owned barrier buffers.
+fn invalidate_barrier_overlaps(map: &Buffers, from: u64, to: u64) {
+    if from >= to {
+        return;
+    }
+    for (_, entry) in map.range(..(to, 0)) {
+        if entry.end > from {
+            entry.barrier_overlap.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -4137,6 +4156,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             for key in over {
                 let gone = map.remove(&key);
                 if let Some(entry) = &gone {
+                    invalidate_barrier_overlaps(&map, key.0, entry.end);
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
@@ -4151,9 +4171,13 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert(
+            (start, resource),
+            Entry { end, shadow: None, taken, upload, object, barrier_overlap: AtomicU8::new(0) },
+        ) {
             told = told.max(old.end);
         }
+        invalidate_barrier_overlaps(&map, start, told);
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -4186,13 +4210,19 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .filter(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
             .map(|(k, _)| *k)
             .collect();
-        keys.into_iter()
+        let mut max_end = start;
+        let removed: Vec<Arc<Shadow>> = keys.into_iter()
             .filter_map(|k| map.remove(&k))
             .filter_map(|e| {
+                max_end = max_end.max(e.end);
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
-            .collect()
+            .collect();
+        if max_end > start {
+            invalidate_barrier_overlaps(&map, start, max_end);
+        }
+        removed
     };
     for shadow in gone {
         crate::host::retire(shadow);
@@ -4282,13 +4312,19 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         let mut map = buffers_mut();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
-        keys.into_iter()
+        let mut max_end = start;
+        let removed: Vec<Option<Arc<Shadow>>> = keys.into_iter()
             .filter_map(|k| map.remove(&k))
             .map(|e| {
+                max_end = max_end.max(e.end);
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
-            .collect()
+            .collect();
+        if max_end > start {
+            invalidate_barrier_overlaps(&map, start, max_end);
+        }
+        removed
     };
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
@@ -4538,6 +4574,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     // Another buffer or a window answers for its range from now on (told
     // under the lock).
     if let Some(entry) = map.remove(&(start, resource)) {
+        invalidate_barrier_overlaps(&map, start, entry.end);
         crate::descriptor::stage::changed(start, entry.end);
     }
 }
@@ -4562,6 +4599,21 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
+/// Under `LARP_CARD_TIMES`: `[calls, entries_scanned]` in [`barrier_copy`].
+static BARRIER_COPY_SCANS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn report_barrier_scans(frames: f64) {
+    let calls = BARRIER_COPY_SCANS[0].swap(0, Ordering::Relaxed);
+    let scanned = BARRIER_COPY_SCANS[1].swap(0, Ordering::Relaxed);
+    if calls > 0 {
+        tracing::info!(
+            "shadow barrier_copy scans (LARP_CARD_TIMES), per frame: {:.1} calls, {:.0} entries scanned",
+            calls as f64 / frames,
+            scanned as f64 / frames,
+        );
+    }
+}
+
 /// A barrier may name an existing, dedicated GPU-owned copy of an exact
 /// resource registration. GPU-owned windows, aliases, and overlapping
 /// registrations can route accesses through another backing.
@@ -4580,7 +4632,36 @@ pub(crate) fn barrier_copy(resource: usize, start: u64, len: u64) -> Option<Arc<
     if !entry.taken || entry.object.is_some() || entry.end != end || copy.span() != (start, len) {
         return None;
     }
-    let overlaps = map.range(..(end, 0)).rev().any(|(other, entry)| *other != key && entry.end > start);
+    let overlaps = match entry.barrier_overlap.load(Ordering::Relaxed) {
+        1 => {
+            if crate::cardzones::times() {
+                BARRIER_COPY_SCANS[0].fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        }
+        2 => {
+            if crate::cardzones::times() {
+                BARRIER_COPY_SCANS[0].fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        }
+        _ => {
+            let hit = if crate::cardzones::times() {
+                let mut scanned = 0u64;
+                let hit = map.range(..(end, 0)).rev().any(|(other, entry)| {
+                    scanned += 1;
+                    *other != key && entry.end > start
+                });
+                BARRIER_COPY_SCANS[0].fetch_add(1, Ordering::Relaxed);
+                BARRIER_COPY_SCANS[1].fetch_add(scanned, Ordering::Relaxed);
+                hit
+            } else {
+                map.range(..(end, 0)).rev().any(|(other, entry)| *other != key && entry.end > start)
+            };
+            entry.barrier_overlap.store(if hit { 2 } else { 1 }, Ordering::Relaxed);
+            hit
+        }
+    };
     (!overlaps).then(|| copy.clone())
 }
 
@@ -5868,5 +5949,66 @@ mod outside_range_tests {
                 reused.as_secs_f64() * 1_000.0,
             );
         }
+    }
+
+    #[test]
+    fn barrier_overlap_cache_matches_scan_across_mutations() {
+        use super::{Entry, invalidate_barrier_overlaps};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let check = |map: &BTreeMap<(u64, usize), Entry>, key: (u64, usize)| -> (bool, bool) {
+            let entry = &map[&key];
+            let (start, end) = (key.0, entry.end);
+            match entry.barrier_overlap.load(Ordering::Relaxed) {
+                1 => (false, true),
+                2 => (true, true),
+                _ => {
+                    let hit = map.range(..(end, 0)).rev().any(|(other, e)| *other != key && e.end > start);
+                    entry.barrier_overlap.store(if hit { 2 } else { 1 }, Ordering::Relaxed);
+                    (hit, false)
+                }
+            }
+        };
+
+        let make = |end: u64| Entry {
+            end,
+            shadow: None,
+            taken: true,
+            upload: false,
+            object: None,
+            barrier_overlap: AtomicU8::new(0),
+        };
+
+        let mut map = BTreeMap::new();
+        let target = (0x2000, 1);
+        map.insert((0x1000, 10), make(0x1800));
+        map.insert(target, make(0x2800));
+        map.insert((0x3000, 20), make(0x3800));
+
+        // First query misses cache and finds no overlap; second query hits cache.
+        assert_eq!(check(&map, target), (false, false));
+        assert_eq!(check(&map, target), (false, true));
+
+        // Disjoint streaming insert/remove must NOT invalidate `target`'s cache!
+        map.insert((0x5000, 30), make(0x6000));
+        invalidate_barrier_overlaps(&map, 0x5000, 0x6000);
+        assert_eq!(check(&map, target), (false, true));
+
+        // Same-start different resource overlaps; range invalidation clears `target`.
+        map.insert((0x2000, 2), make(0x2400));
+        invalidate_barrier_overlaps(&map, 0x2000, 0x2400);
+        assert_eq!(check(&map, target), (true, false));
+        assert_eq!(check(&map, target), (true, true));
+
+        // Removing the overlapping entry clears overlap.
+        map.remove(&(0x2000, 2));
+        invalidate_barrier_overlaps(&map, 0x2000, 0x2400);
+        assert_eq!(check(&map, target), (false, false));
+
+        // Earlier entry whose end extends into target overlaps.
+        map.insert((0x0800, 3), make(0x2100));
+        invalidate_barrier_overlaps(&map, 0x0800, 0x2100);
+        assert_eq!(check(&map, target), (true, false));
     }
 }

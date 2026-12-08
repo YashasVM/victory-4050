@@ -440,7 +440,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         });
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+                heapfeed::written_final(memory, page, Event::TransientRetired);
             }
         });
     }
@@ -478,7 +478,7 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         }
     };
     if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
+        heapfeed::written_final(memory, top - memory, Event::TransientRelease);
     }
 }
 
@@ -551,7 +551,7 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
         }
     };
     if top > state.cursor {
-        heapfeed::written(state.cursor, top - state.cursor, Event::TransientKick);
+        heapfeed::written_final(state.cursor, top - state.cursor, Event::TransientKick);
     }
     Some(state)
 }
@@ -1453,31 +1453,44 @@ extern "system" fn view_finished(vis: usize) -> u64 {
             return result;
         }
         // Consecutive entries of one entity are the rule: its item is told
-        // once.
-        let (mut last, mut told) = (0, 0);
-        for i in 0..count.min(WALK_GUARD) {
-            let entity: usize = load(entries + v.entry * i + v.entry_entity_at);
-            if entity == 0 || entity == last || load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
-                continue;
-            }
-            last = entity;
-            let item = view_item(t, entity, view as u32);
-            if item == 0 || item == told {
-                continue;
-            }
-            told = item;
-            let record: usize = load(item + t.draw_record_at);
-            if record == 0 {
-                continue;
-            }
-            let bytes = load::<u32>(record + v.record_count_at) as usize * v.list_entry;
-            for lod in 0..v.lods {
-                let lod_list: usize = load(item + v.lod_lists_at + size_of::<u64>() * lod);
-                if lod_list != 0 && bytes != 0 {
-                    heapfeed::written(lod_list, bytes, Event::InstanceLists);
+        // once. Batch all LOD spans into one `FEED.lock()` acquisition per view.
+        thread_local! {
+            static VIEW_SPANS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        VIEW_SPANS.with(|buf| {
+            let mut spans = buf.borrow_mut();
+            spans.clear();
+            let (mut last, mut told) = (0, 0);
+            for i in 0..count.min(WALK_GUARD) {
+                let entity: usize = load(entries + v.entry * i + v.entry_entity_at);
+                if entity == 0 || entity == last || load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
+                    continue;
+                }
+                last = entity;
+                let item = view_item(t, entity, view as u32);
+                if item == 0 || item == told {
+                    continue;
+                }
+                told = item;
+                let record: usize = load(item + t.draw_record_at);
+                if record == 0 {
+                    continue;
+                }
+                let bytes = load::<u32>(record + v.record_count_at) as usize * v.list_entry;
+                if bytes == 0 {
+                    continue;
+                }
+                for lod in 0..v.lods {
+                    let lod_list: usize = load(item + v.lod_lists_at + size_of::<u64>() * lod);
+                    if lod_list != 0 {
+                        spans.push((lod_list, bytes));
+                    }
                 }
             }
-        }
+            if !spans.is_empty() {
+                heapfeed::written_batch(&spans, Event::InstanceLists);
+            }
+        });
         if count > WALK_GUARD {
             seen(WALK_STOPPED, 1);
         }

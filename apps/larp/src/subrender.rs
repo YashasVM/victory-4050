@@ -620,9 +620,20 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most` (keeping the title's 5
+/// workers and native async compute on hosts with `<= 4` fast physical cores
+/// so 8 recording threads do not oversubscribe 4 P-cores).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+        if let Some(fast) = larp_hle::modules::placement::fast_physical_cores()
+            && fast <= 4
+        {
+            tracing::info!(
+                fast_cores = fast,
+                "recording threads: keeping title's {BUILT} (<= 4 fast physical cores; set LARP_SUBRENDER_WORKERS=6..={most} to override)"
+            );
+            return None;
+        }
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {

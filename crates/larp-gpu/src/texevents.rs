@@ -1680,10 +1680,9 @@ pub(crate) fn not_shown(handle: u64) {
 /// The record at `handle` names a view that is not the registry's, or none:
 /// a hold of the slot for a registry texture is over.
 pub(crate) fn not_held(handle: u64) {
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
+    if held_may_contain(handle)
+        && let Some(h) = held_remove(&mut held(), handle)
     {
-        HOLDING.fetch_sub(1, Relaxed);
         h.given_up(GAVE_UP_OTHER_VIEW);
     }
 }
@@ -1772,6 +1771,37 @@ impl Held {
 static HELD: Mutex<BTreeMap<u64, Held>> = Mutex::new(BTreeMap::new());
 /// How many [`HELD`] has: with none, a making does not take its lock.
 static HOLDING: AtomicU64 = AtomicU64::new(0);
+/// Per-bucket refcount filter for [`HELD`] handles (mutated only under [`HELD`])
+/// so negative `not_held` / `hold` checks on unrelated buffer descriptors skip
+/// the global [`HELD`] mutex with one lock-free load.
+const HELD_BUCKETS: usize = 4096;
+static HELD_BUCKET: [std::sync::atomic::AtomicU32; HELD_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; HELD_BUCKETS];
+
+#[inline]
+fn held_bucket(handle: u64) -> usize {
+    ((handle >> 5).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize
+}
+
+#[inline]
+fn held_may_contain(handle: u64) -> bool {
+    HOLDING.load(std::sync::atomic::Ordering::Acquire) > 0
+        && HELD_BUCKET[held_bucket(handle)].load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+fn held_insert(map: &mut BTreeMap<u64, Held>, handle: u64, entry: Held) {
+    if map.insert(handle, entry).is_none() {
+        HELD_BUCKET[held_bucket(handle)].fetch_add(1, std::sync::atomic::Ordering::Release);
+        HOLDING.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn held_remove(map: &mut BTreeMap<u64, Held>, handle: u64) -> Option<Held> {
+    let removed = map.remove(&handle)?;
+    HELD_BUCKET[held_bucket(handle)].fetch_sub(1, std::sync::atomic::Ordering::Release);
+    HOLDING.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    Some(removed)
+}
 /// Diagnostics, since the last line: the most submissions and frames a
 /// slot was held for.
 #[cfg(feature = "diagnostics")]
@@ -1970,7 +2000,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// back ([`unshown`]).
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
-    if HOLDING.load(Relaxed) > 0
+    if held_may_contain(handle)
         && let Some(h) = held().get(&handle)
         && h.key == key
         && !h.due
@@ -2064,7 +2094,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         }
         (texture, Ok((new, class, early, keep, diag)))
     });
-    let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
+    let mut held = if held_may_contain(handle) { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
         Err(released) => {
@@ -2073,8 +2103,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             // as the console's slot names memory with nothing loaded yet,
             // until its lists have finished ([`linger`]) or a record with
             // a texture comes.
-            if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
-                HOLDING.fetch_sub(1, Relaxed);
+            if let Some(h) = held.as_mut().and_then(|h| held_remove(h, handle)) {
                 h.given_up(GAVE_UP_NO_TEXTURE);
             }
             if released {
@@ -2095,7 +2124,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                 h.nothing &= class == SHOWED_NOTHING;
             }
             None => {
-                held.insert(
+                held_insert(
+                    held,
                     handle,
                     Held {
                         key,
@@ -2106,7 +2136,6 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                         nothing: class == SHOWED_NOTHING,
                     },
                 );
-                HOLDING.fetch_add(1, Relaxed);
                 exposed(class, early);
                 #[cfg(feature = "diagnostics")]
                 if early == Some(false) {
@@ -2120,8 +2149,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         }
         return Hold::Keep;
     }
-    if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
-        HOLDING.fetch_sub(1, Relaxed);
+    if let Some(h) = held.as_mut().and_then(|h| held_remove(h, handle)) {
         match class {
             SHOWED_IN_PLACE | SHOWED_MOVED => h.flipped(),
             SHOWED_NOTHING if h.nothing => h.flipped(),
@@ -2291,7 +2319,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
 pub(crate) fn linger_over(handle: u64) -> bool {
     with_registry(|r| {
         !r.by_handle.contains_key(&handle)
-            && !(HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
+            && !(held_may_contain(handle) && held().contains_key(&handle))
             && !(FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
     })
 }
@@ -2301,10 +2329,9 @@ pub(crate) fn linger_over(handle: u64) -> bool {
 /// back the view the slot shows, and a hold of the slot for another record
 /// is over.
 pub(crate) fn record_as_made(handle: u64) {
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
+    if held_may_contain(handle)
+        && let Some(h) = held_remove(&mut held(), handle)
     {
-        HOLDING.fetch_sub(1, Relaxed);
         h.given_up(GAVE_UP_REVERTED);
     }
 }
@@ -2315,9 +2342,8 @@ pub(crate) fn record_as_made(handle: u64) {
 pub(crate) fn tried(handle: u64) {
     let mut held = held();
     if held.get(&handle).is_some_and(|h| h.due)
-        && let Some(h) = held.remove(&handle)
+        && let Some(h) = held_remove(&mut held, handle)
     {
-        HOLDING.fetch_sub(1, Relaxed);
         h.given_up(GAVE_UP_NOT_MADE);
     }
 }
@@ -2397,10 +2423,9 @@ pub(crate) fn slot_freed(handle: u64) {
     if showed {
         add(FREED_SHOWING, 1);
     }
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().remove(&handle)
+    if held_may_contain(handle)
+        && let Some(h) = held_remove(&mut held(), handle)
     {
-        HOLDING.fetch_sub(1, Relaxed);
         h.given_up(GAVE_UP_OTHER_VIEW);
         add(FREED_HELD, 1);
     }

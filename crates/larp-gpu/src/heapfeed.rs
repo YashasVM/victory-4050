@@ -64,7 +64,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, RawPiece, Staging, Want};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,11 +189,12 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
+/// A copy queued: `len` bytes from `offset` of either staging arena `arena`
+/// (resolved once per submission via `take_for_send`, zero per-copy COM
+/// AddRef/Release) or standalone upload buffer `own_buffer` (`arena == None`),
+/// to offset `at` of the card buffer.
 pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) own_buffer: Option<ID3D12Resource>,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
@@ -201,6 +202,18 @@ pub(crate) struct Queued {
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] subtracts this many cuts from the arena's waiting count.
     pieces: u32,
+}
+
+impl Queued {
+    /// Resolves this copy's source upload buffer from the submission's arena table
+    /// or its standalone `own_buffer`.
+    #[inline]
+    pub(crate) fn source<'a>(&'a self, arenas: &'a [Option<ID3D12Resource>]) -> &'a ID3D12Resource {
+        match self.arena {
+            Some(i) => arenas[i].as_ref().expect("fed-heap arena buffer cloned at take_for_send"),
+            None => self.own_buffer.as_ref().expect("standalone fed-heap upload buffer present"),
+        }
+    }
 }
 
 /// The card buffer and what it is of.
@@ -224,6 +237,11 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Count of producers currently copying reserved WC upload slices of the
+    /// current `queued` batch outside `FEED.lock()`. Detached together with
+    /// `queued` in [`take_for_send`], which waits outside the lock until it
+    /// reaches zero (`Acquire`) before returning the batch to `Host::submit`.
+    in_flight: Option<Arc<std::sync::atomic::AtomicUsize>>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -244,6 +262,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    in_flight: None,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -374,9 +393,8 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(&mut self, own_buffer: Option<ID3D12Resource>, offset: u64, arena: Option<usize>, at: u64, len: u64) {
         if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
         {
@@ -385,7 +403,7 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { own_buffer, offset, arena, at, len, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -399,7 +417,45 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let at = (from - start) as u64;
+        // Fast path 1: if this write is strictly contained inside the unsent
+        // tail arena copy, overwrite its upload bytes in-place (zero new
+        // Queued entry, zero overlap/barrier split in copy_runs).
+        // Disabled while any unlocked producer is still copying into this batch
+        // so a contained sync write can never race an async producer on the
+        // same WC upload bytes.
+        let batch_busy = self.in_flight.as_ref().is_some_and(|c| c.load(Ordering::Acquire) > 0);
+        if !batch_busy
+            && let Some(prev) = self.queued.last()
+            && let Some(arena) = prev.arena
+            && at >= prev.at
+            && let Some(rel) = at.checked_sub(prev.at)
+            && rel.checked_add(len).is_some_and(|end| end <= prev.len)
+            && let Some(dst_ptr) = self.staging.arena_ptr(arena, prev.offset + rel, len)
+        {
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: `dst_ptr` lies within the mapped upload arena under `FEED`.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst_ptr, to - from) };
+                return Ok(());
+            }
+            take(from, dst_ptr, to - from);
+            return Ok(());
+        }
+        // Fast path 2: if this write starts exactly where the previous unsent
+        // arena copy ended and the arena cursor is right after it, cut without
+        // 16-byte alignment padding so `push_queued` coalesces them into one copy.
+        let exact_contiguous = self.queued.last().is_some_and(|prev| {
+            prev.arena.is_some_and(|a| {
+                prev.at.checked_add(prev.len) == Some(at)
+                    && prev.offset.checked_add(prev.len) == self.staging.arena_used(a)
+                    && prev.pieces < u32::MAX
+            })
+        });
+        let RawPiece { own_buffer, offset, data, arena } =
+            self.staging.cut_raw_from(len, !exact_contiguous, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -409,12 +465,71 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            self.push_queued(own_buffer, offset, arena, at, len);
             return Ok(());
         }
         take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        self.push_queued(own_buffer, offset, arena, at, len);
         Ok(())
+    }
+
+    /// Reserves a fresh, non-aliasing upload slice for `[from, to)` and queues
+    /// its copy in FIFO order without performing the WC memcpy under `FEED`.
+    /// Caller must hold an active [`InFlightGuard`] for this batch and copy
+    /// `to - from` bytes from `from` into the returned `data` pointer before
+    /// releasing the guard.
+    fn reserve_unlocked(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<*mut u8, Want> {
+        let len = (to - from) as u64;
+        let at = (from - start) as u64;
+        let exact_contiguous = self.queued.last().is_some_and(|prev| {
+            prev.arena.is_some_and(|a| {
+                prev.at.checked_add(prev.len) == Some(at)
+                    && prev.offset.checked_add(prev.len) == self.staging.arena_used(a)
+                    && prev.pieces < u32::MAX
+            })
+        });
+        let RawPiece { own_buffer, offset, data, arena } =
+            self.staging.cut_raw_from(len, !exact_contiguous, made)?;
+        self.push_queued(own_buffer, offset, arena, at, len);
+        Ok(data)
+    }
+
+    fn acquire_batch(&mut self) -> Arc<std::sync::atomic::AtomicUsize> {
+        let counter = self
+            .in_flight
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        counter.fetch_add(1, Ordering::Relaxed);
+        Arc::clone(counter)
+    }
+}
+
+/// Ensures an unlocked WC copy reservation always issues a WC store fence and
+/// releases its batch's in-flight count on drop.
+struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `_mm_sfence` orders WC stores from this thread before the
+        // Release store makes them visible to `take_for_send` / GPU submission.
+        unsafe {
+            core::arch::x86_64::_mm_sfence();
+        }
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Spins briefly then yields until all unlocked producers copying into `batch`
+/// have completed their WC stores and released their guards.
+fn wait_batch(batch: &std::sync::atomic::AtomicUsize) {
+    let mut spins = 0u32;
+    while batch.load(Ordering::Acquire) != 0 {
+        if spins < 256 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -643,7 +758,193 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+/// Under `LARP_CARD_TIMES`: `FEED` mutex contention and hold telemetry.
+/// Layout per bucket (`0 = written_sync`, `1 = written_final`, `2 = drain`, `3 = drain_wait`, `4 = cards_own`):
+/// `[calls, wait_ns, hold_ns, max_wait_ns, bytes]`.
+static FEED_TIMES: [[AtomicU64; 5]; 5] = [const { [const { AtomicU64::new(0) }; 5] }; 5];
+const FEED_WRITTEN_SYNC: usize = 0;
+const FEED_WRITTEN_FINAL: usize = 1;
+const FEED_DRAIN: usize = 2;
+const FEED_DRAIN_WAIT: usize = 3;
+const FEED_CARDS_OWN: usize = 4;
+
+#[inline]
+fn lock_feed_timed(bucket: usize) -> (std::sync::MutexGuard<'static, Feed>, Option<std::time::Instant>) {
+    if !crate::cardzones::times() {
+        return (feed(), None);
+    }
+    let before = std::time::Instant::now();
+    let guard = feed();
+    let acquired = std::time::Instant::now();
+    let wait_ns = acquired.duration_since(before).as_nanos() as u64;
+    let b = &FEED_TIMES[bucket];
+    b[0].fetch_add(1, Ordering::Relaxed);
+    b[1].fetch_add(wait_ns, Ordering::Relaxed);
+    b[3].fetch_max(wait_ns, Ordering::Relaxed);
+    (guard, Some(acquired))
+}
+
+#[inline]
+fn finish_feed_timed(bucket: usize, acquired: Option<std::time::Instant>, bytes: u64) {
+    if let Some(acquired) = acquired {
+        let hold_ns = acquired.elapsed().as_nanos() as u64;
+        let b = &FEED_TIMES[bucket];
+        b[2].fetch_add(hold_ns, Ordering::Relaxed);
+        if bytes > 0 {
+            b[4].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Logs per-frame `FEED` lock wait and hold times when `LARP_CARD_TIMES` is active.
+pub(crate) fn report_contention(frames: f64) {
+    const NAMES: [&str; 5] = ["sync", "final", "drain", "drain_wait", "cards_own"];
+    let mut parts = Vec::new();
+    for (i, name) in NAMES.iter().enumerate() {
+        let b = &FEED_TIMES[i];
+        let calls = b[0].swap(0, Ordering::Relaxed);
+        let wait_ns = b[1].swap(0, Ordering::Relaxed);
+        let hold_ns = b[2].swap(0, Ordering::Relaxed);
+        let max_wait_ns = b[3].swap(0, Ordering::Relaxed);
+        let bytes = b[4].swap(0, Ordering::Relaxed);
+        if calls > 0 {
+            parts.push(format!(
+                "{name}: wait {:.2}ms (max {:.2}ms), hold {:.2}ms, {:.0} calls, {:.1}MB",
+                wait_ns as f64 / 1e6 / frames,
+                max_wait_ns as f64 / 1e6,
+                hold_ns as f64 / 1e6 / frames,
+                calls as f64 / frames,
+                bytes as f64 / 1e6 / frames,
+            ));
+        }
+    }
+    if !parts.is_empty() {
+        tracing::info!("heapfeed FEED lock (LARP_CARD_TIMES), per frame (sum across threads): {}", parts.join("; "));
+    }
+}
+
+/// Like [`written`], for producer-owned final spans whose title bytes are
+/// guaranteed immutable until this call returns (retired/released/pre-kick
+/// transient pages). Reserves fresh non-aliasing WC upload slices under
+/// `FEED`, then executes the WC memcpy outside `FEED` so recording threads
+/// copy in parallel while [`take_for_send`] waits for the detached batch.
+pub fn written_final(address: usize, len: usize, event: Event) {
+    written_inner(address, len, event, true);
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
+    written_inner(address, len, event, false);
+}
+
+/// Announces a batch of `(address, len)` spans under a single `FEED.lock()`
+/// acquisition (releasing and re-acquiring only when new upload memory must
+/// be allocated), reducing mutex traffic for loops such as `InstanceLists`.
+pub fn written_batch(spans: &[(usize, usize)], event: Event) {
+    if spans.is_empty() || !on() {
+        return;
+    }
+    let (start_hint, stop_hint) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let mut idx = 0usize;
+    let mut cur_at: Option<usize> = None;
+    let mut made: Option<Made> = None;
+    loop {
+        while idx < spans.len() {
+            let (addr, len) = spans[idx];
+            if len == 0 {
+                idx += 1;
+                cur_at = None;
+                continue;
+            }
+            if stop_hint != 0 && (addr >= stop_hint || addr.saturating_add(len) <= start_hint) {
+                idx += 1;
+                cur_at = None;
+                continue;
+            }
+            break;
+        }
+        if idx >= spans.len() {
+            drop(made.take());
+            return;
+        }
+        let (mut feed, acquired) = lock_feed_timed(FEED_WRITTEN_SYNC);
+        let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+        let Some(heap) = &feed.heap else {
+            drop(feed);
+            finish_feed_timed(FEED_WRITTEN_SYNC, acquired, 0);
+            drop(made.take());
+            for &(addr, len) in &spans[idx..] {
+                if len > 0 && (stop_hint == 0 || (addr < stop_hint && addr.saturating_add(len) > start_hint)) {
+                    count(DROPPED, 1);
+                    count(DROPPED + 1, len as u64);
+                }
+            }
+            return;
+        };
+        let (h_start, h_end) = (heap.start, heap.end);
+        let mut wanted: Option<(Want, usize)> = None;
+        let mut copied_bytes = 0u64;
+        while idx < spans.len() {
+            let (addr, len) = spans[idx];
+            if len == 0 {
+                idx += 1;
+                cur_at = None;
+                continue;
+            }
+            let end = addr.saturating_add(len);
+            let at = cur_at.unwrap_or(addr);
+            let (from, to) = (at.max(h_start), end.min(h_end));
+            if from < to {
+                let pieces = outside(from, to, &feed.cards_own);
+                let mut kept = 0usize;
+                for (a, b) in pieces {
+                    match feed.queue(h_start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, h_start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
+                    }
+                }
+                copied_bytes += kept as u64;
+                let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+                if wanted.is_some() {
+                    break;
+                }
+            }
+            idx += 1;
+            cur_at = None;
+        }
+        drop(feed);
+        finish_feed_timed(FEED_WRITTEN_SYNC, acquired, copied_bytes);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
+        drop(made.take());
+        let Some((want, a)) = wanted else { return };
+        match want.make() {
+            Some(m) => made = Some(m),
+            None => {
+                no_upload_memory();
+                return;
+            }
+        }
+        cur_at = Some(a);
+    }
+}
+
+fn written_inner(address: usize, len: usize, event: Event, allow_unlocked: bool) {
     if len == 0 || !on() {
         return;
     }
@@ -653,6 +954,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    let bucket = if allow_unlocked { FEED_WRITTEN_FINAL } else { FEED_WRITTEN_SYNC };
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -660,39 +962,75 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
-        let mut feed = feed();
-        let held = std::time::Instant::now();
+        let (mut feed, acquired) = lock_feed_timed(bucket);
+        let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
+            finish_feed_timed(bucket, acquired, 0);
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        let use_unlocked = allow_unlocked && feed.model.is_none();
+        #[cfg(not(feature = "diagnostics"))]
+        let use_unlocked = allow_unlocked;
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut copied_bytes = 0u64;
+        // Reserved unlocked copy work for this section: `(src_from, dst_ptr, len)`.
+        let mut pending_inline: [(usize, *mut u8, usize); OUTSIDE_INLINE] = [(0, std::ptr::null_mut(), 0); OUTSIDE_INLINE];
+        let mut pending_inline_len = 0usize;
+        let mut pending_spilled: Vec<(usize, *mut u8, usize)> = Vec::new();
+        let mut batch_guard: Option<InFlightGuard> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                if use_unlocked {
+                    match feed.reserve_unlocked(start, a, b, &mut made) {
+                        Ok(data) => {
+                            if batch_guard.is_none() {
+                                batch_guard = Some(InFlightGuard(feed.acquire_batch()));
+                            }
+                            let piece = (a, data, b - a);
+                            if pending_inline_len < OUTSIDE_INLINE {
+                                pending_inline[pending_inline_len] = piece;
+                                pending_inline_len += 1;
+                            } else {
+                                pending_spilled.push(piece);
+                            }
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
                         }
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                } else {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
+            copied_bytes = kept as u64;
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
@@ -704,7 +1042,21 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        finish_feed_timed(bucket, acquired, copied_bytes);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
+        // Execute reserved WC copies outside `FEED.lock()`, then drop `batch_guard`
+        // (issues `_mm_sfence` and Release-decrements the batch's in-flight count)
+        // BEFORE any `want.make()` retry.
+        if let Some(_guard) = batch_guard {
+            for &(src_from, dst_ptr, copy_len) in &pending_inline[..pending_inline_len] {
+                take(src_from, dst_ptr, copy_len);
+            }
+            for (src_from, dst_ptr, copy_len) in pending_spilled {
+                take(src_from, dst_ptr, copy_len);
+            }
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -745,7 +1097,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let (mut guard, acquired) = lock_feed_timed(FEED_CARDS_OWN);
+    guard.cards_own = joined;
+    drop(guard);
+    finish_feed_timed(FEED_CARDS_OWN, acquired, 0);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1655,6 +2010,14 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    if crate::cardzones::times() {
+        tracing::info!(
+            "heapfeed events (LARP_CARD_TIMES), per frame calls (MB): writeback {:.0} ({:.2}), flip {:.0} ({:.2}), \
+             t_release {:.0} ({:.2}), t_kick {:.0} ({:.2}), t_retired {:.0} ({:.2}), material {:.0} ({:.2}), \
+             record_pool {:.0} ({:.2}), inst_lists {:.0} ({:.2}), layer {:.0} ({:.2})",
+            w.0, w.1, f.0, f.1, r.0, r.1, k.0, k.1, t.0, t.1, m.0, m.1, p.0, p.1, i.0, i.1, l.0, l.1,
+        );
+    }
     tracing::debug!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
@@ -1750,7 +2113,12 @@ fn lie(queued: &[Queued], tails: QueueTails) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    let same_src = match (q.arena, r.arena) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => q.own_buffer == r.own_buffer,
+                        _ => false,
+                    };
+                    counts[4] += u64::from(same_src && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1821,26 +2189,59 @@ pub(crate) fn queued() -> bool {
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(host: &crate::host::Host, number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
+/// Returns `(queued, arena_buffers, card_buffer)` with at most one COM clone
+/// per referenced arena instead of one per queued copy.
+pub(crate) fn take_for_send(
+    host: &crate::host::Host,
+    number: u64,
+) -> Option<(Vec<Queued>, Vec<Option<ID3D12Resource>>, ID3D12Resource)> {
+    let (queued, arenas, buffer, batch) = {
+        let (mut feed, acquired) = lock_feed_timed(FEED_DRAIN);
         QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        if feed.queued.is_empty() || feed.heap.is_none() {
+            drop(feed);
+            finish_feed_timed(FEED_DRAIN, acquired, 0);
             return None;
         }
         let spare = SEND_SPARE.with(|spare| std::mem::take(&mut *spare.borrow_mut()));
         let queued = std::mem::replace(&mut feed.queued, spare);
+        let batch = feed.in_flight.take();
+        let mut arenas: Vec<Option<ID3D12Resource>> = Vec::new();
+        let mut total_bytes = 0u64;
         for q in &queued {
+            total_bytes += q.len;
             feed.staging.taken(q.arena, q.pieces, number);
+            if let Some(i) = q.arena {
+                if arenas.len() <= i {
+                    arenas.resize(i + 1, None);
+                }
+                if arenas[i].is_none() {
+                    arenas[i] = feed.staging.arena_buffer(i).cloned();
+                }
+            }
         }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let buffer = feed.heap.as_ref().unwrap().shadow.buffer.clone();
+        drop(feed);
+        finish_feed_timed(FEED_DRAIN, acquired, total_bytes);
+        (queued, arenas, buffer, batch)
     };
+    if let Some(batch) = batch {
+        let t0 = crate::cardzones::times().then(std::time::Instant::now);
+        wait_batch(&batch);
+        if let Some(t0) = t0 {
+            let ns = t0.elapsed().as_nanos() as u64;
+            let b = &FEED_TIMES[FEED_DRAIN_WAIT];
+            b[0].fetch_add(1, Ordering::Relaxed);
+            b[1].fetch_add(ns, Ordering::Relaxed);
+            b[3].fetch_max(ns, Ordering::Relaxed);
+        }
+    }
     if crate::cardzones::times() {
+        let _lie = crate::submitzones::enter(crate::submitzones::Place::SmallLie);
         let (signalled, completed) = host.upload_queue_tails();
         lie(&queued, QueueTails::sample(signalled, completed));
     }
-    Some((queued, buffer))
+    Some((queued, arenas, buffer))
 }
 
 /// Recycle only the allocation, once each source has been released or retired.
@@ -1854,15 +2255,15 @@ pub(crate) fn recycle_send(queued: Vec<Queued>) {
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((mut queued, buffer)) = take_for_send(host, number) else { return };
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
+    let Some((mut queued, arenas, buffer)) = take_for_send(host, number) else { return };
+    // Borrow both destination (`&buffer`) and source via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
         .iter()
         .map(|q| CopyRef {
             class: CopyClass::Heap,
             to: &buffer,
-            from: &q.buffer,
+            from: q.source(&arenas),
             offset: q.offset,
             at: q.at,
             len: q.len,
@@ -1872,8 +2273,8 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+        if let Some(own) = q.own_buffer {
+            crate::host::retire(own);
         }
     }
     recycle_send(queued);
@@ -2219,5 +2620,32 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    #[test]
+    fn detached_batch_wait_observes_all_unlocked_producer_writes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let batch = Arc::new(AtomicUsize::new(0));
+        let slots = Arc::new((0..8).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            batch.fetch_add(1, Ordering::Relaxed);
+            let guard = InFlightGuard(Arc::clone(&batch));
+            let slots = Arc::clone(&slots);
+            handles.push(std::thread::spawn(move || {
+                let _guard = guard;
+                std::thread::yield_now();
+                slots[i].store(0xA500 + i, Ordering::Relaxed);
+            }));
+        }
+        wait_batch(&batch);
+        assert_eq!(batch.load(Ordering::Acquire), 0);
+        for (i, slot) in slots.iter().enumerate() {
+            assert_eq!(slot.load(Ordering::Relaxed), 0xA500 + i);
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

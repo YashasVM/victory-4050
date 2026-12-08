@@ -205,6 +205,14 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
+/// Number of physical cores of the host's fastest efficiency class (e.g., P-cores
+/// on Intel hybrid CPUs), or `None` if core topology cannot be queried.
+pub fn fast_physical_cores() -> Option<usize> {
+    let cores = classed_cores().ok()?;
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    Some(cores.iter().filter(|c| c.0 == fastest && c.1 != 0).count())
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches

@@ -1344,15 +1344,37 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 1024;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+/// Under `LARP_CARD_TIMES`: `[retries, sleeps]` observed in [`read_record`].
+static RECORD_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe of the record at `handle`: hashed by its 32-byte slot across
+/// 1,024 cache-line-isolated stripes so regular strides across workers avoid
+/// false contention.
+#[inline]
+fn stripe_index(handle: u64) -> usize {
+    ((handle >> 5).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize
+}
+
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[stripe_index(handle)].0
+}
+
+/// Logs `read_record` stripe retries and 1 ms sleeps when `LARP_CARD_TIMES` is active.
+pub(crate) fn report_record_waits(frames: f64) {
+    let retries = RECORD_WAITS[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let sleeps = RECORD_WAITS[1].swap(0, std::sync::atomic::Ordering::Relaxed);
+    if retries > 0 || sleeps > 0 {
+        tracing::info!(
+            "descriptor read_record waits (LARP_CARD_TIMES), per frame: retries {:.1}, sleeps {:.2}",
+            retries as f64 / frames,
+            sleeps as f64 / frames,
+        );
+    }
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1418,13 +1440,20 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
+        if crate::cardzones::times() {
+            RECORD_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        }
         // A preempted lower-priority writer needs a runnable CPU to finish.
         // Yielding only to other runnable peers can keep all cores busy.
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
         } else {
+            if crate::cardzones::times() {
+                RECORD_WAITS[1].fetch_add(1, Ordering::Relaxed);
+            }
             sleep(std::time::Duration::from_millis(1));
+            spins_left = READ_SPINS;
         }
     }
 }
@@ -2186,5 +2215,17 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn record_stripes_hash_regular_strides_within_bounds() {
+        let mut seen = std::collections::HashSet::new();
+        for i in 0u64..256 {
+            let handle = 0x1_0000_0000u64 + (i * 64) * 32;
+            let idx = super::stripe_index(handle);
+            assert!(idx < super::STRIPES);
+            seen.insert(idx);
+        }
+        assert!(seen.len() > 200, "hashed record stripes should spread 64-slot strides (got {})", seen.len());
     }
 }

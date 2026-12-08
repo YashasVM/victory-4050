@@ -34,10 +34,10 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     larp_gpu::framewaits::title_sleep(place, ms, || {
-        if ms == 1 {
+        if (1..=2).contains(&ms) {
             // Rust uses a high-resolution waitable timer on supported Windows
             // versions and falls back to Sleep when the timer is unavailable.
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(u64::from(ms)));
         } else {
             // SAFETY: plain wait. This preserves Sleep(0) and INFINITE.
             unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
