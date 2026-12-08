@@ -649,6 +649,7 @@ impl Spans {
     }
 }
 
+mod copy_parallel;
 mod copy_stream;
 mod feed_uploads;
 
@@ -659,10 +660,26 @@ mod feed_uploads;
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
 fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
-    copy_runs_core(copies.len(), |i| {
-        let c = &copies[i];
-        (c.to.as_raw() as usize, c.at, c.len)
-    })
+    copy_runs_core_opt(
+        copies.len(),
+        |i| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.at, c.len)
+        },
+        false,
+    )
+    .0
+}
+
+fn copy_runs_planned(copies: &[CopyRef<'_>], batch: bool) -> (Vec<Vec<usize>>, bool) {
+    copy_runs_core_opt(
+        copies.len(),
+        |i| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.at, c.len)
+        },
+        batch,
+    )
 }
 
 #[derive(Default)]
@@ -699,11 +716,19 @@ fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
 }
 
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
+    copy_runs_core_opt(n, get, false).0
+}
+
+fn copy_runs_core_opt(
+    n: usize,
+    get: impl Fn(usize) -> (usize, u64, u64),
+    want_sorted_single: bool,
+) -> (Vec<Vec<usize>>, bool) {
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     if n == 1 {
-        return vec![vec![0]];
+        return (vec![vec![0]], false);
     }
     thread_local! {
         static COPY_RUNS_SCRATCH: std::cell::RefCell<(
@@ -737,7 +762,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             items.push((to, at, at.saturating_add(len), i as u32));
         }
         if n >= 16 && ordered_copies(items) {
-            return vec![(0..n).collect()];
+            return (vec![(0..n).collect()], false);
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
         // buffer are contiguous connected components.
@@ -831,16 +856,30 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         }
 
         if kept_count == 0 {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if !any_clustered {
             let mut only = Vec::with_capacity(kept_count);
+            // When batching is on and all surviving writes are disjoint and
+            // positive-length, emit them directly in `items`'s already-sorted
+            // `(to, at)` order so `copy_stream::emit` skips its redundant sort.
+            // Disjoint positive-length intervals sorted by `(to, at)` keep
+            // every coalescable `(to, from, at)` pair adjacent.
+            if want_sorted_single && !any_zero && kept_count > 2 {
+                for &(_, _, _, idx) in items.iter() {
+                    let i = idx as usize;
+                    if state[i] != 0 {
+                        only.push(i);
+                    }
+                }
+                return (vec![only], true);
+            }
             for (i, &st) in state.iter().enumerate() {
                 if st != 0 {
                     only.push(i);
                 }
             }
-            return vec![only];
+            return (vec![only], false);
         }
 
         // General pass 2: only clustered copies (`state == 2`) touch `run_map`.
@@ -891,7 +930,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             run_map.clear();
             run_map.shrink_to_fit();
         }
-        runs
+        (runs, false)
     })
 }
 
@@ -6806,8 +6845,13 @@ fn blocked_by(
 fn stale_under_flights(runs: &[&HostList]) -> bool {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
+    // up to date at most). Cache shadows that already reported no pending
+    // writes during this scan so repeated Refresh/Exact steps avoid taking
+    // the shadow's pending mutex again (new writes cannot be declared until
+    // after this scan under the submission lock).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    let mut known_empty = [0usize; 32];
+    let mut empty_len = 0usize;
     for list in runs {
         for step in &list.deferred().copies {
             // A range brought up to date exactly by the engine's size
@@ -6818,12 +6862,19 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
                 Step::Exact(shadow, address, len, _) => Some((shadow, address, len)),
                 _ => None,
             };
-            if let Some((shadow, address, len)) = refreshed
-                && shadow.writes_pending()
-            {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+            if let Some((shadow, address, len)) = refreshed {
+                let key = Arc::as_ptr(shadow) as usize;
+                if known_empty[..empty_len].contains(&key) {
+                    continue;
+                }
+                if shadow.writes_pending() {
+                    match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
+                        Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
+                        None => spans.push((shadow.clone(), *address, *address + *len)),
+                    }
+                } else if empty_len < known_empty.len() {
+                    known_empty[empty_len] = key;
+                    empty_len += 1;
                 }
             }
         }
@@ -8027,7 +8078,7 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -8053,12 +8104,12 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
+            if let Some((ref queued, ref arenas, ref buffer)) = heap {
                 for q in queued {
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
                         to: buffer,
-                        from: &q.buffer,
+                        from: q.source(arenas),
                         offset: q.offset,
                         at: q.at,
                         len: q.len,
@@ -8101,11 +8152,11 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((mut queued, _buffer)) = heap {
+            if let Some((mut queued, _arenas, _buffer)) = heap {
                 for q in queued.drain(..) {
-                    if q.arena.is_none() {
+                    if let Some(own) = q.own_buffer {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(own);
                     }
                 }
                 crate::heapfeed::recycle_send(queued);
@@ -8373,10 +8424,81 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = {
+            let _plan = crate::submitzones::enter(crate::submitzones::Place::SmallPlan);
+            copy_stream::prepare_planned(copies.len(), info, || copy_runs_planned(copies, opt))
+        };
         let count = runs.len();
         if count == 0 {
             return;
+        }
+        // Parallel COPY command-list recording for large copy batches (Sol's Option C):
+        // materialize planned ops with exact COPY_DEST->COPY_DEST run barriers, record
+        // across up to 3 COPY command lists in parallel, and execute all lists in exact
+        // planned order in one `ExecuteCommandLists` call.
+        if opt
+            && copies.len() >= copy_parallel::PARALLEL_MIN_OPS
+            && (count == 1 || copy_parallel::supports_enhanced_barriers(self))
+        {
+            thread_local! {
+                static PARALLEL_OPS: std::cell::RefCell<Vec<copy_parallel::Op>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let sent = PARALLEL_OPS.with(|cell| {
+                let mut ops = cell.borrow_mut();
+                ops.clear();
+                {
+                    let _plan = crate::submitzones::enter(crate::submitzones::Place::SmallPlan);
+                    for r_idx in 0..count {
+                        let mut first_in_run = r_idx > 0;
+                        runs.emit(r_idx, info, opt, |i, len| {
+                            ops.push(copy_parallel::Op {
+                                copy_idx: i as u32,
+                                len,
+                                barrier_before: first_in_run,
+                            });
+                            first_in_run = false;
+                        });
+                    }
+                }
+                if ops.len() < copy_parallel::PARALLEL_MIN_OPS {
+                    return None;
+                }
+                let recorded = {
+                    let _rec = crate::submitzones::enter(crate::submitzones::Place::SmallRecord);
+                    copy_parallel::record_all(self, copies, &ops)
+                };
+                if ops.capacity() * std::mem::size_of::<copy_parallel::Op>() > KEEP_BYTES {
+                    ops.clear();
+                    ops.shrink_to_fit();
+                }
+                Some(recorded)
+            });
+            if let Some(recorded) = sent {
+                let (smalls, cmds, local) = match recorded {
+                    Ok(ok) => ok,
+                    Err(e) => fail(format_args!("copies could not be recorded in parallel on the copy queue ({e})")),
+                };
+                let list_count = cmds.len() as u64;
+                {
+                    let _exec = crate::submitzones::enter(crate::submitzones::Place::SmallExec);
+                    crate::submitzones::host(|| {
+                        // SAFETY: closed COPY command lists in exact planned shard order;
+                        // buffers stay live until submission `number` finishes.
+                        unsafe { self.copy_queue.ExecuteCommandLists(&cmds) };
+                    });
+                }
+                for small in smalls {
+                    keep_copy(number, small);
+                }
+                for (idx, val) in local.into_iter().enumerate() {
+                    if val != 0 {
+                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                    }
+                }
+                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(list_count, Ordering::Relaxed);
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                return;
+            }
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
@@ -8411,12 +8533,16 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for r_idx in 0..count {
-                            if r_idx > 0 {
-                                list7.Barrier(&[group]);
+                        {
+                            let _rec = crate::submitzones::enter(crate::submitzones::Place::SmallRecord);
+                            for r_idx in 0..count {
+                                if r_idx > 0 {
+                                    list7.Barrier(&[group]);
+                                }
+                                emit_run(&list, r_idx, &mut local);
                             }
-                            emit_run(&list, r_idx, &mut local);
                         }
+                        let _exec = crate::submitzones::enter(crate::submitzones::Place::SmallExec);
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
@@ -8447,7 +8573,11 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
+                    {
+                        let _rec = crate::submitzones::enter(crate::submitzones::Place::SmallRecord);
+                        emit_run(&list, r_idx, &mut local);
+                    }
+                    let _exec = crate::submitzones::enter(crate::submitzones::Place::SmallExec);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())

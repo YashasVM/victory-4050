@@ -5,6 +5,9 @@ pub(super) type Info = (usize, usize, u64, u64, u64, usize);
 
 pub(super) enum Runs {
     Direct(usize),
+    /// Single disjoint run whose indices are already sorted in `(dst, at)` order
+    /// by the planner, so `emit` can fold adjacent spans without a second sort.
+    SortedSingle(Vec<usize>),
     Indexed(Vec<Vec<usize>>),
 }
 
@@ -37,10 +40,29 @@ pub(super) fn prepare(
     }
 }
 
+/// Like [`prepare`], except `fallback` can mark a single disjoint run as already
+/// sorted in `(dst, at)` order so [`Runs::emit`] skips its redundant sort.
+pub(super) fn prepare_planned(
+    n: usize,
+    info: impl Fn(usize) -> Info,
+    fallback: impl FnOnce() -> (Vec<Vec<usize>>, bool),
+) -> Runs {
+    if linear(n, &info) {
+        Runs::Direct(n)
+    } else {
+        let (mut runs, sorted_single) = fallback();
+        if sorted_single && runs.len() == 1 {
+            Runs::SortedSingle(runs.pop().unwrap())
+        } else {
+            Runs::Indexed(runs)
+        }
+    }
+}
+
 impl Runs {
     pub(super) fn len(&self) -> usize {
         match self {
-            Self::Direct(_) => 1,
+            Self::Direct(_) | Self::SortedSingle(_) => 1,
             Self::Indexed(r) => r.len(),
         }
     }
@@ -53,6 +75,10 @@ impl Runs {
     ) {
         match self {
             Self::Direct(n) => send(0..*n, info, batch, copy),
+            Self::SortedSingle(run) => {
+                debug_assert_eq!(k, 0);
+                send(run.iter().copied(), info, batch, copy);
+            }
             Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
         }
     }
@@ -194,5 +220,64 @@ mod tests {
         // A source change does not allow overlap in the same destination.
         v[32].2 = v[31].2;
         assert!(!linear(v.len(), &|i| v[i]));
+    }
+
+    #[test]
+    fn planned_sorted_single_matches_reference_bytes_and_coalescing() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for trial in 0..800 {
+            let n = 3 + (trial % 64);
+            let mut v: Vec<Info> = Vec::with_capacity(n);
+            for i in 0..n {
+                let dst = (next() % 3) as usize;
+                let src = (next() % 2) as usize;
+                let at = match trial % 3 {
+                    0 => (next() % 32) * 8, // lots of full overwrites & adjacent spans
+                    1 => next() % 128,      // partial overlaps & gaps
+                    _ => ((n - i) as u64) * 16, // reverse-ordered disjoint spans
+                };
+                let len = 1 + (next() % 16);
+                let off = if trial % 3 == 2 { at } else { (i as u64) * 32 };
+                let class = (next() % 2) as usize;
+                v.push((dst, src, at, off, len, class));
+            }
+            let mut planned = prepare_planned(
+                v.len(),
+                |i| v[i],
+                || super::super::copy_runs_core_opt(v.len(), |i| (v[i].0, v[i].2, v[i].4), true),
+            );
+            let mut reference = prepare(v.len(), |i| v[i], || {
+                super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4))
+            });
+            assert_eq!(planned.len(), reference.len());
+            // Verify identical final bytes per destination and identical run count.
+            let mut dst_planned = vec![vec![0u16; 1200]; 3];
+            let mut dst_ref = vec![vec![0u16; 1200]; 3];
+            for k in 0..planned.len() {
+                let mut ops_p = Vec::new();
+                let mut ops_r = Vec::new();
+                planned.emit(k, |i| v[i], true, |i, len| ops_p.push((i, len)));
+                reference.emit(k, |i| v[i], true, |i, len| ops_r.push((i, len)));
+                for &(i, len) in &ops_p {
+                    let (d, _, at, _, _, _) = v[i];
+                    for b in 0..len as usize {
+                        dst_planned[d][at as usize + b] = (i + 1) as u16;
+                    }
+                }
+                for &(i, len) in &ops_r {
+                    let (d, _, at, _, _, _) = v[i];
+                    for b in 0..len as usize {
+                        dst_ref[d][at as usize + b] = (i + 1) as u16;
+                    }
+                }
+            }
+            assert_eq!(dst_planned, dst_ref, "trial {trial} byte mismatch");
+        }
     }
 }

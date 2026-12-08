@@ -49,6 +49,16 @@ pub(crate) struct Piece {
     pub(crate) arena: Option<usize>,
 }
 
+/// Upload memory cut without per-piece COM `AddRef`/`Release` for arena cuts.
+/// For arena cuts (`arena.is_some()`), `own_buffer` is `None` and the arena's
+/// `ID3D12Resource` is borrowed via [`Staging::arena_buffer`] once on drain.
+pub(crate) struct RawPiece {
+    pub(crate) own_buffer: Option<ID3D12Resource>,
+    pub(crate) offset: u64,
+    pub(crate) data: *mut u8,
+    pub(crate) arena: Option<usize>,
+}
+
 /// One arena of upload memory.
 struct Arena {
     buffer: ID3D12Resource,
@@ -177,6 +187,110 @@ impl Staging {
             }
             None => self.cut(len),
         }
+    }
+
+    /// Arena cut with zero per-piece COM `AddRef`/`Release` for high-frequency
+    /// callers (`heapfeed`). When `align_start` is false and the current arena
+    /// has room, cuts at the exact byte cursor so contiguous destination spans
+    /// can coalesce without 16-byte padding gaps; otherwise aligns the start to
+    /// 16 bytes for SIMD copies.
+    pub(crate) fn cut_raw_from(
+        &mut self,
+        len: u64,
+        align_start: bool,
+        made: &mut Option<Made>,
+    ) -> Result<RawPiece, Want> {
+        if let Some(m) = made.take() {
+            match self.cut_raw_with(len, align_start, m) {
+                Ok(piece) => return Ok(piece),
+                Err(m) => *made = Some(m),
+            }
+        }
+        self.cut_raw(len, align_start)
+    }
+
+    fn cut_raw(&mut self, len: u64, align_start: bool) -> Result<RawPiece, Want> {
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made };
+        if len > ARENA_PIECE_MOST {
+            return Err(want(true));
+        }
+        let need = len.max(1);
+        if !self.has_room_raw(need, align_start) {
+            let finished = crate::host::finished();
+            let free = self
+                .arenas
+                .iter()
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            let Some(i) = free else {
+                return Err(want(false));
+            };
+            self.arenas[i].as_mut().unwrap().used = 0;
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_raw(need, align_start))
+    }
+
+    fn cut_raw_with(&mut self, len: u64, align_start: bool, made: Made) -> Result<RawPiece, Made> {
+        if made.own {
+            if made.len < len {
+                return Err(made);
+            }
+            return Ok(RawPiece { own_buffer: Some(made.buffer), offset: 0, data: made.data, arena: None });
+        }
+        if len > ARENA_PIECE_MOST {
+            return Err(made);
+        }
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+        if i == self.arenas.len() {
+            self.arenas.push(arena);
+        } else {
+            self.arenas[i] = arena;
+        }
+        let need = len.max(1);
+        if !self.has_room_raw(need, align_start) {
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_raw(need, align_start))
+    }
+
+    fn has_room_raw(&self, len: u64, align_start: bool) -> bool {
+        self.current.is_some_and(|i| {
+            let used = self.arenas[i].as_ref().unwrap().used;
+            let start = if align_start { used.next_multiple_of(16) } else { used };
+            start.checked_add(len).is_some_and(|end| end <= ARENA)
+        })
+    }
+
+    fn cut_current_raw(&mut self, len: u64, align_start: bool) -> RawPiece {
+        let i = self.current.expect("an arena with room is current");
+        let a = self.arenas[i].as_mut().unwrap();
+        let at = if align_start { a.used.next_multiple_of(16) } else { a.used };
+        a.used = at + len;
+        a.usage.waiting += 1;
+        a.usage.idle_since = None;
+        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        RawPiece { own_buffer: None, offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+    }
+
+    /// Mapped pointer inside `arena` at `offset` (for in-place overwrite of an
+    /// unsent tail entry while holding the staging lock).
+    pub(crate) fn arena_ptr(&self, arena: usize, offset: u64, len: u64) -> Option<*mut u8> {
+        let a = self.arenas.get(arena)?.as_ref()?;
+        offset.checked_add(len).filter(|&end| end <= a.used)?;
+        // SAFETY: `[offset, offset + len)` lies inside `ARENA`.
+        Some(unsafe { a.data.add(offset as usize) })
+    }
+
+    /// The `ID3D12Resource` of `arena`, cloned once per submission on drain.
+    pub(crate) fn arena_buffer(&self, arena: usize) -> Option<&ID3D12Resource> {
+        self.arenas.get(arena)?.as_ref().map(|a| &a.buffer)
+    }
+
+    /// Current byte cursor of `arena` (for exact-adjacency checks).
+    pub(crate) fn arena_used(&self, arena: usize) -> Option<u64> {
+        self.arenas.get(arena)?.as_ref().map(|a| a.used)
     }
 
     fn has_room(&self, piece: u64) -> bool {

@@ -110,7 +110,7 @@ public static class BenchWin32 {
     New-Item -ItemType Directory -Force -Path $captureDir | Out-Null
     Get-ChildItem $captureDir -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
-    $env:LARP_SHADER_REPLACE = 'C:\Users\ADMIN\code\larp\target\shader-replace'
+    if (-not $env:LARP_SHADER_REPLACE)   { $env:LARP_SHADER_REPLACE = 'C:\Users\ADMIN\code\larp\target\shader-replace' }
     $dlssDir = Join-Path (Split-Path $LarpExe) 'dlss'
     if (Test-Path (Join-Path $dlssDir 'nvngx_dlss.dll')) { $env:LARP_DLSS_PATH = $dlssDir }
     if (-not $env:LARP_PRELOAD_THREADS)  { $env:LARP_PRELOAD_THREADS  = '4' }
@@ -153,14 +153,15 @@ public static class BenchWin32 {
         $proc.Refresh()
         if ($proc.HasExited) { break }
 
-        $vram = 0; $gpu = 0
-        $q = (& nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits 2>$null)
+        $vram = 0; $gpu = 0; $pwr = ""; $clk = ""; $tmp = ""
+        $q = (& nvidia-smi --query-gpu=memory.used,utilization.gpu,power.draw,clocks.gr,temperature.gpu --format=csv,noheader,nounits 2>$null)
         if ($q) {
             $p = ($q -split ',').Trim()
             if ($p.Length -ge 2) {
                 [int]::TryParse($p[0], [ref]$vram) | Out-Null
                 [int]::TryParse($p[1], [ref]$gpu) | Out-Null
             }
+            if ($p.Length -ge 5) { $pwr = $p[2]; $clk = $p[3]; $tmp = $p[4] }
         }
         if ($vram -gt $peakVram) { $peakVram = $vram }
 
@@ -176,7 +177,7 @@ public static class BenchWin32 {
             }
         }
 
-        if (-not $inGame -and (($draws -ge 40) -or ($vram -ge 2200 -and $draws -gt 15))) {
+        if (-not $inGame -and ($draws -ge 500)) {
             $inGame = $true
             $inGameAt = Get-Date
             Write-Host ("[{0:HH:mm:ss}] IN-GAME DETECTED (fps={1}, draws={2}, vram={3} MiB)" -f (Get-Date), $fps, $draws, $vram)
@@ -187,7 +188,7 @@ public static class BenchWin32 {
         $phase = if ($inGame) { 'ingame' } elseif ($draws -gt 0) { 'menu' } else { 'startup' }
         $ts = (Get-Date).ToString('HH:mm:ss')
         "$ts,$vram,$gpu,$fps,$draws,$lastBeingMade,$phase" | Out-File $csvPath -Append -Encoding utf8
-        Write-Host "[$ts] phase=$phase vram=${vram}MiB gpu=${gpu}% fps=$fps draws=$draws being_made=$lastBeingMade"
+        Write-Host "[$ts] phase=$phase vram=${vram}MiB gpu=${gpu}% pwr=${pwr}W clk=${clk}MHz temp=${tmp}C fps=$fps draws=$draws being_made=$lastBeingMade"
 
         if (-not $NoCapture -and $inGame -and $shots.Count -lt 4) {
             $elapsed = ((Get-Date) - $inGameAt).TotalSeconds

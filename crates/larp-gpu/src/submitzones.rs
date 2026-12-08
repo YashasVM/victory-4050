@@ -13,64 +13,84 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
+#[repr(usize)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
-    Lock,
+    Lock = 0,
     /// `plan_card_order`.
-    Plan,
+    Plan = 1,
     /// `late_blocked` and the settle or wait it asks for.
-    Blocked,
+    Blocked = 2,
     /// The sweep, with the settle made for it.
-    Sweep,
+    Sweep = 3,
     /// `make_waiting`, `shadow::preparing`.
-    Begin,
+    Begin = 4,
     /// The one write-watch asking, its rechecks and the settles they ask for.
-    AskOnce,
+    AskOnce = 5,
     /// `run_deferred` of each list (with its planned fills' wait).
-    Steps,
+    Steps = 6,
     /// `prelude` of each list.
-    Preludes,
+    Preludes = 7,
     /// `Batch::flush`.
-    Flush,
+    Flush = 8,
     /// `ask_once_end`, `take_snapshots`, the settle for card results.
-    Snapshots,
-    PiecesSend,
-    TextureSend,
-    SmallSend,
-    CardBefore,
+    Snapshots = 9,
+    PiecesSend = 10,
+    TextureSend = 11,
+    SmallSend = 12,
+    CardBefore = 13,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
-    Execute,
+    Execute = 14,
     /// After the send: the ranges the flight declares, until the return.
-    After,
+    After = 15,
     /// A submission that is waited for: from its execute to the return.
-    Sync,
+    Sync = 16,
     // Outside `Host::submit`.
     /// The title's `ExecuteCommandLists`, outside what is below.
-    Queue,
+    Queue = 17,
     /// `execute_late` around its submission: joining the line of flights.
-    Join,
+    Join = 18,
     /// `execute_late` after the join: the settle or wait it asks for
     /// (fewer than 256 lists in the air; bottom-of-pipe writes).
-    Most,
+    Most = 19,
     /// `land`: landed flights' lists reset and kept.
-    Land,
+    Land = 20,
     /// `queue::release_held`, outside the submissions it makes.
-    Release,
+    Release = 21,
     /// The title's present, outside the above.
-    Present,
+    Present = 22,
     /// The title's queue `Signal`.
-    Signal,
+    Signal = 23,
     /// The title's queue `Wait`.
-    Wait,
+    Wait = 24,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
-    FrameWait,
+    FrameWait = 25,
+    /// Sub-stages inside `small_and_heap_send` / `copy_send_refs` (under `LARP_CARD_TIMES`).
+    SmallPlan = 26,
+    SmallRecord = 27,
+    SmallExec = 28,
+    SmallLie = 29,
 }
+
+const PLACES: usize = 30;
+const PLACE_NAMES: [&str; PLACES] = [
+    "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes",
+    "flush", "snapshots", "pieces_send", "texture_send", "small_send", "card_before",
+    "execute", "after", "sync", "queue", "join", "most", "land", "release", "present",
+    "signal", "wait", "frame_wait",
+    "small_plan", "small_record", "small_exec", "small_lie",
+];
+
+static PLACE_NS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+static PLACE_CALLS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
@@ -87,6 +107,56 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// Under `LARP_CARD_TIMES`: single active `(Place, started)` timer on this thread.
+    static TIMING: RefCell<Option<(Place, Instant)>> = const { RefCell::new(None) };
+}
+
+fn record_elapsed(place: Place, started: Instant, count_call: bool) {
+    let idx = place as usize;
+    PLACE_NS[idx].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    if count_call {
+        PLACE_CALLS[idx].fetch_add(1, Relaxed);
+    }
+}
+
+/// Switches the thread's single active timer to `next`, charging any elapsed time
+/// on the previous timer before replacing it. Returns the interrupted `Place` (if any).
+fn switch_timing(next: Option<Place>, count_prev_call: bool) -> Option<Place> {
+    let now = Instant::now();
+    let prev = TIMING.with(|t| t.replace(next.map(|p| (p, now))));
+    if let Some((place, started)) = prev {
+        record_elapsed(place, started, count_prev_call);
+        Some(place)
+    } else {
+        None
+    }
+}
+
+/// Logs per-stage CPU times when `LARP_CARD_TIMES` is active.
+pub(crate) fn report(frames: f64) {
+    let mut parts: Vec<(f64, String)> = Vec::new();
+    for i in 0..PLACES {
+        let ns = PLACE_NS[i].swap(0, Relaxed);
+        let calls = PLACE_CALLS[i].swap(0, Relaxed);
+        if calls > 0 {
+            let ms = ns as f64 / 1e6 / frames;
+            if ms >= 0.01 {
+                parts.push((ms, format!("{} {:.2}ms ({:.1})", PLACE_NAMES[i], ms, calls as f64 / frames)));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return;
+    }
+    parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let text: Vec<String> = parts.into_iter().map(|(_, s)| s).collect();
+    tracing::info!(
+        "submit stages on CPU (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
+        text.join("; ")
+    );
+    crate::heapfeed::report_contention(frames);
+    crate::descriptor::report_record_waits(frames);
+    crate::shadow::report_barrier_scans(frames);
 }
 
 fn of(place: Place) -> Zone {
@@ -121,6 +191,10 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::SmallPlan => at!("small_send: copy_runs"),
+        Place::SmallRecord => at!("small_send: CopyBufferRegion"),
+        Place::SmallExec => at!("small_send: Close+Execute"),
+        Place::SmallLie => at!("small_send: card_times lie()"),
     })
 }
 
@@ -129,30 +203,41 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// Outer place paused when this scope was entered (resumed on drop).
+    outer_place: Option<Place>,
+    timing_active: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let timing_active = crate::cardzones::times();
+    let outer_place = if timing_active { switch_timing(Some(place), false) } else { None };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, outer_place, timing_active };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, outer_place, timing_active }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timing_active = crate::cardzones::times();
+    let outer_place = if timing_active { switch_timing(Some(Place::Lock), false) } else { None };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, outer_place, timing_active };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, outer_place, timing_active }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timing_active {
+            // Finish the active inner stage (counting its call) and resume any paused outer stage.
+            switch_timing(self.outer_place.take(), true);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +252,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::cardzones::times() {
+        switch_timing(Some(place), true);
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +280,39 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_switch_timing_is_exclusive_and_preserves_prefix() {
+        for i in 0..PLACES {
+            PLACE_NS[i].store(0, Relaxed);
+            PLACE_CALLS[i].store(0, Relaxed);
+        }
+        TIMING.with(|t| *t.borrow_mut() = None);
+
+        // Simulate Queue -> Join -> Lock -> Plan -> return (all exclusive, no double-count).
+        let outer_q = switch_timing(Some(Place::Queue), false);
+        assert!(outer_q.is_none());
+        let outer_j = switch_timing(Some(Place::Join), false);
+        assert!(matches!(outer_j, Some(Place::Queue)));
+        let outer_l = switch_timing(Some(Place::Lock), false);
+        assert!(matches!(outer_l, Some(Place::Join)));
+        switch_timing(Some(Place::Plan), true);
+        // Drop submission (Plan finishes, resumes Join).
+        switch_timing(outer_l, true);
+        // Drop Join (Join finishes, resumes Queue).
+        switch_timing(outer_j, true);
+        // Drop Queue (Queue finishes, active becomes None).
+        switch_timing(outer_q, true);
+
+        assert!(TIMING.with(|t| t.borrow().is_none()));
+        assert_eq!(PLACE_CALLS[Place::Lock as usize].load(Relaxed), 1);
+        assert_eq!(PLACE_CALLS[Place::Plan as usize].load(Relaxed), 1);
+        assert_eq!(PLACE_CALLS[Place::Join as usize].load(Relaxed), 1);
+        assert_eq!(PLACE_CALLS[Place::Queue as usize].load(Relaxed), 1);
+    }
 }
