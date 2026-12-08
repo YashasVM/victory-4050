@@ -68,9 +68,11 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Experimental: combine the dwords of a scalar SRV load.
+pub const SCALAR_LOAD_VECTORS: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// Every pass.
+/// Every default pass.
 pub const ALL: u32 = MODULE | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
@@ -657,7 +659,7 @@ impl Module {
     /// An unsigned upper bound for an i32, looking through a few operations.
     /// Stop at phis and at the depth limit. Arithmetic that could wrap never
     /// proves a tighter bound than the full range.
-    fn unsigned_max_i32(&self, v: V, depth: u8) -> u32 {
+    pub(crate) fn unsigned_max_i32(&self, v: V, depth: u8) -> u32 {
         if let Some((32, k)) = self.int_k(v) {
             return k as u32;
         }

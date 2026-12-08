@@ -114,6 +114,9 @@ pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
 pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 
+/// Largest raw byte offset issued by the general buffer lowering.
+pub(super) const RAW_OFFSET_LIMIT: u32 = 0x7fff_ffc0;
+
 /// The view-heap slot of the raw view of the title memory the card reads
 /// in place (the title's graphics heap), which a table's constants are
 /// read through by offset ([`CONSTANTS_IN_HEAP`]): the first slot past the
@@ -487,7 +490,7 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { RAW_OFFSET_LIMIT };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
@@ -508,6 +511,23 @@ impl Shader {
             }
             _ => args,
         };
+        self.op_unclamped(block, name, attr, ret, opcode, args)
+    }
+
+    /// A raw load whose last dword's byte offset is proved to be within
+    /// [`RAW_OFFSET_LIMIT`] by the caller.
+    pub(super) fn raw_load_in_range(&mut self, block: usize, handle: V, offset: V, count: u32) -> V {
+        #[cfg(test)]
+        record(|| "rawBufferLoad.f32".to_owned());
+        let undef = self.m.undef(self.t.i32);
+        let mask = self.m.i8((1u8 << count) - 1);
+        let align = self.m.i32(4);
+        self.op_unclamped(
+            block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret, 139, &[handle, offset, undef, mask, align],
+        )
+    }
+
+    fn op_unclamped(&mut self, block: usize, name: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
         let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
             f
         } else {

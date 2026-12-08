@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{CONSTANTS_REACH, RAW_OFFSET_LIMIT, Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -35,6 +35,12 @@ mod halves;
 mod perm;
 
 type Why = &'static str;
+
+/// Last starting byte of a consecutive range whose dwords all fit below
+/// the raw buffer offset clamp, inclusive.
+fn raw_span_start_limit(count: u32) -> u32 {
+    RAW_OFFSET_LIMIT - 4 * (count - 1)
+}
 
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
@@ -8262,29 +8268,11 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<_> = self
+                .scalar_raw_words(h, addr, shift, count)
+                .into_iter()
+                .map(|word| (word, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -8307,25 +8295,7 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.scalar_raw_words(h, addr, shift, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -8401,6 +8371,97 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// The dwords of one scalar buffer instruction through a raw SRV. DXIL
+    /// checks each component of a raw load against the view's bounds. The
+    /// original dword addresses must still be consecutive after applying
+    /// the translator's overflow and raw offset guards.
+    fn scalar_raw_words(&mut self, handle: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
+        if count == 1 || super::shader_opt() & super::bitcode::opt::SCALAR_LOAD_VECTORS == 0 {
+            return self.scalar_raw_fallback(handle, addr, shift, count);
+        }
+        let last_start = raw_span_start_limit(count);
+        // The shift table stores a raw view's alignment bias (0..15).
+        // A table entry that names bytes in the shared heap view can instead
+        // supply their offset, bounded by the host's CONSTANTS_REACH.
+        let max_shift = if shift.is_some() { CONSTANTS_REACH } else { 0 };
+        let in_range = u64::from(self.s.m.unsigned_max_i32(addr, 4)) + max_shift <= u64::from(last_start);
+        // A branch around two loads is a poor trade when the address varies.
+        // Lane-pair lowering uses one SSA thread for both console lanes.
+        if !in_range && (count == 2 || LANE_PAIRS.get()) {
+            return self.scalar_raw_fallback(handle, addr, shift, count);
+        }
+        let head = self.cur;
+        let biased = shift.map_or(addr, |shift| self.s.m.bin(head, Bin::Add, addr, shift));
+        if in_range {
+            return self.scalar_raw_vector(handle, biased, count);
+        }
+
+        let limit = self.s.m.i32(last_start);
+        let fits = self.s.m.cmp(head, pred::IULE, biased, limit);
+        let fits = if let Some(shift) = shift {
+            // If the first addition did not wrap, biased >= addr. Its
+            // distance from the clamp proves every later addition fits.
+            let did_not_wrap = self.s.m.cmp(head, pred::IUGE, biased, shift);
+            self.s.m.bin(head, Bin::And, fits, did_not_wrap)
+        } else {
+            fits
+        };
+        let (vector, scalar, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(fits, vector, scalar));
+        self.cur = vector;
+        let wide = self.scalar_raw_vector(handle, biased, count);
+        self.s.m.terminate(vector, Term::Br(join));
+        self.cur = scalar;
+        let narrow = self.scalar_raw_fallback(handle, addr, shift, count);
+        self.s.m.terminate(scalar, Term::Br(join));
+        self.cur = join;
+        wide.into_iter()
+            .zip(narrow)
+            .map(|(wide, narrow)| {
+                let word = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(word, vec![(wide, vector), (narrow, scalar)]);
+                word
+            })
+            .collect()
+    }
+
+    fn scalar_raw_vector(&mut self, handle: V, addr: V, count: u32) -> Vec<V> {
+        let b = self.cur;
+        let mut words = Vec::with_capacity(count as usize);
+        for word in (0..count).step_by(4) {
+            let byte = if word == 0 {
+                addr
+            } else {
+                let offset = self.s.m.i32(4 * word);
+                self.s.m.bin(b, Bin::Add, addr, offset)
+            };
+            let width = (count - word).min(4);
+            let raw = self.s.raw_load_in_range(b, handle, byte, width);
+            for channel in 0..width {
+                let value = self.s.m.extract(b, raw, channel);
+                words.push(self.as_int(value));
+            }
+        }
+        words
+    }
+
+    fn scalar_raw_fallback(&mut self, handle: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
+        let b = self.cur;
+        let (undef, align, mask) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4), self.s.m.i8(1));
+        (0..count)
+            .map(|word| {
+                let offset = self.s.m.i32(4 * word);
+                let byte = self.s.m.bin(b, Bin::Add, addr, offset);
+                let byte = shift.map_or(byte, |shift| self.shifted(byte, shift));
+                let raw = self.s.op(
+                    b, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[handle, byte, undef, mask, align],
+                );
+                let value = self.s.m.extract(b, raw, 0);
+                self.as_int(value)
+            })
+            .collect()
     }
 
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
@@ -15343,6 +15404,37 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
                 && !data.is_some_and(|d| operand_has_reg(d, r))
         }),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_raw_vector_guard_excludes_wrapping_and_clamped_words() {
+    let scalar = |addr: u32, shift: u32| addr.checked_add(shift).unwrap_or(addr).min(RAW_OFFSET_LIMIT);
+    for count in [2, 4, 8, 16] {
+        let span = 4 * (count - 1);
+        let limit = raw_span_start_limit(count);
+        assert_eq!(limit.checked_add(span), Some(RAW_OFFSET_LIMIT));
+        let fits = |addr: u32, shift: u32| {
+            let biased = addr.wrapping_add(shift);
+            biased <= limit && biased >= shift
+        };
+        assert!(fits(limit, 0));
+        assert!(!fits(limit + 4, 0));
+        assert!(!fits(u32::MAX - 3, 4));
+        for shift in [0, 4, 12, CONSTANTS_REACH as u32, u32::MAX - 3] {
+            for edge in [0, limit.wrapping_sub(shift), RAW_OFFSET_LIMIT, u32::MAX - shift, u32::MAX] {
+                for delta in -16..=16 {
+                    let addr = edge.wrapping_add_signed(delta);
+                    let biased = addr.wrapping_add(shift);
+                    if fits(addr, shift) {
+                        for k in 0..count {
+                            assert_eq!(scalar(addr.wrapping_add(4 * k), shift), biased + 4 * k);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
