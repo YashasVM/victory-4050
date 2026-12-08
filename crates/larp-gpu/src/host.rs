@@ -7,7 +7,7 @@
 //! overlap there.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -194,6 +194,28 @@ fn retire_gate_depth() -> usize {
     retire_gate_count(REGISTERING.load(Ordering::SeqCst)) as usize
 }
 
+/// Coordinates parked submitters in [`enter_submit_guard`] with retires/submits
+/// releasing `REGISTERING` capacity without unbounded yield busy-loops.
+static SUBMIT_GATE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SUBMIT_GATE_LOCK: Mutex<()> = Mutex::new(());
+static SUBMIT_GATE_CV: Condvar = Condvar::new();
+
+#[inline]
+fn notify_submit_gate() {
+    if SUBMIT_GATE_WAITERS.load(Ordering::SeqCst) != 0 {
+        let _guard = SUBMIT_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        SUBMIT_GATE_CV.notify_all();
+    }
+}
+
+struct SubmitGateWaiterGuard;
+
+impl Drop for SubmitGateWaiterGuard {
+    fn drop(&mut self) {
+        SUBMIT_GATE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Panic-safe RAII guard holding one unit of [`RETIRE_GATE_ONE`] in [`REGISTERING`]
 /// until the inline idle `drop(object)` has finished.
 struct IdleRetireGateGuard;
@@ -201,6 +223,7 @@ struct IdleRetireGateGuard;
 impl Drop for IdleRetireGateGuard {
     fn drop(&mut self) {
         REGISTERING.fetch_sub(RETIRE_GATE_ONE, Ordering::SeqCst);
+        notify_submit_gate();
     }
 }
 
@@ -313,6 +336,7 @@ struct DisarmRegisteringOnDrop;
 impl Drop for DisarmRegisteringOnDrop {
     fn drop(&mut self) {
         REGISTERING.fetch_sub(REG_ONE, Ordering::SeqCst);
+        notify_submit_gate();
     }
 }
 
@@ -419,7 +443,16 @@ fn enter_submit_guard() -> ActiveGuard {
                 spins += 1;
                 std::hint::spin_loop();
             } else {
-                std::thread::yield_now();
+                SUBMIT_GATE_WAITERS.fetch_add(1, Ordering::SeqCst);
+                let _waiter = SubmitGateWaiterGuard;
+                let mut guard = SUBMIT_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let cur = REGISTERING.load(Ordering::SeqCst);
+                    if retire_gate_count(cur) == 0 && reg_count(cur) < REG_COUNT_MAX {
+                        break;
+                    }
+                    guard = SUBMIT_GATE_CV.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
             }
             continue;
         }
@@ -1732,13 +1765,8 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                background_thread();
+                demote_background_worker_priority();
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -2465,20 +2493,70 @@ pub fn on_every_report(report: fn()) {
 /// title's threads calls first (`larp-hle`'s placement: binds it where
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
 
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
+/// Sets what each of the layer's background maintenance threads (`larp-land`,
+/// `larp-reaper`) calls first to offload onto E-cores on hybrid <=4 P-core CPUs.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
+}
+
 /// Called first by each of the layer's frame threads: the relay, its
-/// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
-/// threads (pipeline compiles, writers, watchers, the window) do not call
-/// it.
+/// helper, copy recorders, the memory value watcher, the shadow refresh
+/// workers, the texture thread, the frame pacer.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// Called once per submitting/presenting title thread so critical submission
+/// work stays pinned on P-cores when hybrid mode leaves other title threads free.
+#[inline]
+pub(crate) fn pin_frame_thread_once() {
+    if ON_FRAME_THREAD.get().is_none() {
+        return;
+    }
+    thread_local! {
+        static PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    PINNED.with(|p| {
+        if !p.get() {
+            p.set(true);
+            frame_thread();
+        }
+    });
+}
+
+/// Called first by background maintenance threads (`larp-land`, `larp-reaper`).
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
+        start();
+    }
+}
+
+pub(crate) fn promote_frame_worker_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+fn demote_background_worker_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
 
@@ -3191,11 +3269,13 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    has_named: std::sync::atomic::AtomicBool,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    has_entries: std::sync::atomic::AtomicBool,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -3221,6 +3301,7 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    has_twins: std::sync::atomic::AtomicBool,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -3247,6 +3328,7 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    has_pipelines: std::sync::atomic::AtomicBool,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -3262,10 +3344,12 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    has_card_constants: std::sync::atomic::AtomicBool,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    has_card_reads: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -3302,6 +3386,7 @@ pub(crate) struct HostList {
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
     notes: Mutex<Vec<Note>>,
+    has_notes: std::sync::atomic::AtomicBool,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -5538,8 +5623,10 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
-            for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+            if list.has_named.load(Ordering::Acquire) {
+                for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                }
             }
             {
                 let deferred = list.deferred();
@@ -5565,8 +5652,10 @@ impl Touch {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                 add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
             }
-            for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.steps, shadow, from, end);
+            if list.has_card_reads.load(Ordering::Acquire) {
+                for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.steps, shadow, from, end);
+                }
             }
         }
         // The layer's own: a texture taken to a copy layout and back.
@@ -7025,7 +7114,8 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    frame_thread();
+    background_thread();
+    demote_background_worker_priority();
     loop {
         let landed = {
             let mut line = line();
@@ -7136,6 +7226,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    promote_frame_worker_priority();
     let Some(host) = host() else {
         return;
     };
@@ -7877,7 +7968,9 @@ impl Host {
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                has_named: std::sync::atomic::AtomicBool::new(false),
                 entries: Mutex::default(),
+                has_entries: std::sync::atomic::AtomicBool::new(false),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -7885,6 +7978,7 @@ impl Host {
                 compute,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
+                has_twins: std::sync::atomic::AtomicBool::new(false),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -7892,11 +7986,14 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
+                has_pipelines: std::sync::atomic::AtomicBool::new(false),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
+                has_card_constants: std::sync::atomic::AtomicBool::new(false),
                 card_reads: Mutex::default(),
+                has_card_reads: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -7908,6 +8005,7 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
+                has_notes: std::sync::atomic::AtomicBool::new(false),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -10151,23 +10249,34 @@ impl Host {
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
         }
-        // In the order given: what tells the title the card is done.
+        struct DeferredFlightBookkeeping {
+            queue: usize,
+            layers: Vec<crate::cardzones::Layer>,
+            sent_at: crate::cardzones::Sending,
+            card: Option<CardPlan>,
+            landed_idx: usize,
+        }
+        // Publish title-visible writes, read-backs, and fence signals FIRST before
+        // running cardzones timestamp read-backs, card_done bookkeeping, or message polling.
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut deferred_bookkeeping = Vec::with_capacity(items.len());
         for item in items {
             match item {
-                Late::Run(mut flight) => {
+                Late::Run(flight) => {
                     last = flight.number;
-                    for (run, &i) in flight.order.iter().enumerate() {
-                        crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
+                    for &i in &flight.order {
                         read_backs(flight.lists[i].host());
-                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                     }
-                    crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
-                    if let Some(card) = flight.card {
-                        self.card_done(card);
-                    }
+                    let landed_idx = landed.len();
                     landed.push((flight.lists, flight.order));
+                    deferred_bookkeeping.push(DeferredFlightBookkeeping {
+                        queue: flight.queue,
+                        layers: flight.layers,
+                        sent_at: flight.sent_at,
+                        card: flight.card,
+                        landed_idx,
+                    });
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => {
@@ -10179,6 +10288,17 @@ impl Host {
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
             presents_landed(last);
+        }
+        for mut entry in deferred_bookkeeping {
+            let (lists, order) = &landed[entry.landed_idx];
+            for (run, &i) in order.iter().enumerate() {
+                crate::cardzones::layers_landed(&mut entry.layers, run, entry.sent_at);
+                crate::cardzones::landed(entry.queue, lists[i].host(), entry.sent_at);
+            }
+            crate::cardzones::layers_landed(&mut entry.layers, usize::MAX, entry.sent_at);
+            if let Some(card) = entry.card {
+                self.card_done(card);
+            }
         }
         self.log_messages();
         {
@@ -10952,8 +11072,9 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = (usize, bool)>) -> u64 {
         late_threads();
+        pin_frame_thread_once();
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
@@ -10967,8 +11088,8 @@ impl Host {
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
-            for key in textures {
-                touch.textures.insert(key, TexUse { write: false, bracket: true });
+            for (key, bracket) in textures {
+                touch.textures.insert(key, TexUse { write: false, bracket });
             }
             self.graphics_lists(&touch, 0);
         }
@@ -11060,6 +11181,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        pin_frame_thread_once();
         let active = enter_submit_guard();
         let queue = if late && (queue != crate::queues::COMPUTE || runs.iter().all(|r| r.is_compute())) {
             queue
@@ -12216,24 +12338,39 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.has_away.store(false, Ordering::Relaxed);
+        if self.has_named.swap(false, Ordering::Relaxed) {
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_entries.swap(false, Ordering::Relaxed) {
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_away.swap(false, Ordering::Relaxed) {
+            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_twins.swap(false, Ordering::Relaxed) {
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_pipelines.swap(false, Ordering::Relaxed) {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_card_reads.swap(false, Ordering::Relaxed) {
+            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if self.has_card_constants.load(Ordering::Relaxed)
+            && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_notes.swap(false, Ordering::Relaxed) {
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -12278,6 +12415,7 @@ impl HostList {
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_named.store(true, Ordering::Release);
             let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
@@ -12344,8 +12482,10 @@ impl HostList {
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_named.store(true, Ordering::Release);
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
+        self.has_entries.store(true, Ordering::Release);
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
 
@@ -12353,6 +12493,9 @@ impl HostList {
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
+        if !self.has_entries.load(Ordering::Acquire) {
+            return;
+        }
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
@@ -12428,6 +12571,7 @@ impl HostList {
     /// The list's commands name the twin of a depth texture (a view of it,
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
+        self.has_twins.store(true, Ordering::Release);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
     }
 
@@ -12463,6 +12607,7 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_named.store(true, Ordering::Release);
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
@@ -12659,6 +12804,7 @@ impl HostList {
         unsafe {
             self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
+        self.has_notes.store(true, Ordering::Release);
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -12793,7 +12939,7 @@ impl HostList {
                 return false;
             }
         }
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.has_named.load(Ordering::Acquire) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether nothing recorded since the list was opened does any work
@@ -12805,12 +12951,13 @@ impl HostList {
     fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
-            && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && (!self.has_named.load(Ordering::Acquire) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_pipelines.store(true, Ordering::Release);
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
@@ -12876,6 +13023,7 @@ impl HostList {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
             name(&buffer, || "list constants on the card".into());
             *c = Some((buffer, 0, false));
+            self.has_card_constants.store(true, Ordering::Release);
         }
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
@@ -12910,6 +13058,7 @@ impl HostList {
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
+            self.has_card_reads.store(true, Ordering::Release);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
@@ -16010,6 +16159,25 @@ mod present_back_transitions_tests {
         let disjoint = meet(&present, &compute_writes_other);
         assert!(!disjoint.order);
         assert!(!disjoint.textures);
+
+        // When no barrier was emitted on a presented texture (`bracket: false`),
+        // an unrelated newest compute flight must not trigger a false wait via `across`.
+        let mut present_no_bracket = Touch { from: 4, ..Touch::default() };
+        present_no_bracket.textures.insert(0x1000, TexUse { write: false, bracket: false });
+        let flights = [(10u64, Some(&compute_writes_other))];
+        let (shared_fence, untold_wait) = across(crate::queues::GRAPHICS, &present_no_bracket, &flights, 0, 0);
+        assert_eq!(shared_fence, 0);
+        assert_eq!(untold_wait, None);
+
+        // If compute writes the same texture, read-vs-write still orders even with `bracket: false`.
+        let flights_writer = [(11u64, Some(&compute_writes_shown))];
+        let (writer_fence, _) = across(crate::queues::GRAPHICS, &present_no_bracket, &flights_writer, 0, 0);
+        assert_eq!(writer_fence, 11);
+
+        // When a barrier WAS emitted (`bracket: true`), unrelated newest compute still orders defensively.
+        let (shared_bracket, untold_bracket) = across(crate::queues::GRAPHICS, &present, &flights, 0, 0);
+        assert_eq!(shared_bracket, 0);
+        assert!(untold_bracket.is_some());
     }
 }
 
@@ -17070,6 +17238,7 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        pin_frame_thread_once();
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
         // SAFETY: a live resource.
@@ -17225,8 +17394,11 @@ impl Host {
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
+            let shown_transitioned = !read.is_empty();
+            let mut over_transitioned = Vec::with_capacity(over.len());
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                over_transitioned.push(!there.is_empty());
                 read.extend(there);
                 unread.extend(from);
             }
@@ -17284,8 +17456,12 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
-                        .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
+                    let textures = std::iter::once((std::ptr::from_ref(shown) as usize, shown_transitioned))
+                        .chain(
+                            over.iter()
+                                .zip(over_transitioned)
+                                .map(|(plane, transitioned)| (std::ptr::from_ref(plane.0) as usize, transitioned)),
+                        );
                     let flown = self.execute_own(copy, textures);
                     p.ahead[i].1 = flown;
                     flown
@@ -19200,13 +19376,16 @@ pub(crate) mod pix_test_support {
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
+            has_named: std::sync::atomic::AtomicBool::new(false),
             entries: Mutex::default(),
+            has_entries: std::sync::atomic::AtomicBool::new(false),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
+            has_twins: std::sync::atomic::AtomicBool::new(false),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -19214,11 +19393,14 @@ pub(crate) mod pix_test_support {
             behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
+            has_pipelines: std::sync::atomic::AtomicBool::new(false),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
+            has_card_constants: std::sync::atomic::AtomicBool::new(false),
             card_reads: Mutex::default(),
+            has_card_reads: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
@@ -19230,6 +19412,7 @@ pub(crate) mod pix_test_support {
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
+            has_notes: std::sync::atomic::AtomicBool::new(false),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),

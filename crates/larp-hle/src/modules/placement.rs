@@ -213,6 +213,44 @@ pub fn fast_physical_cores() -> Option<usize> {
     Some(cores.iter().filter(|c| c.0 == fastest && c.1 != 0).count())
 }
 
+fn process_affinity_mask() -> Option<usize> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    (get(process, &mut allowed, &mut system) != 0 && allowed != 0).then_some(allowed)
+}
+
+fn slow_mask_from_classed_cores(cores: &[(u8, u64)]) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    let slow = cores
+        .iter()
+        .filter(|core| core.0 < fastest && core.1 != 0)
+        .fold(0u64, |all, core| all | core.1);
+    (slow != 0).then_some(slow)
+}
+
+/// Bitmask of all logical processors outside the fastest core efficiency class,
+/// or `None` when all cores share one efficiency class or topology cannot be read.
+fn slow_cores_raw() -> Option<u64> {
+    slow_mask_from_classed_cores(&classed_cores().ok()?)
+}
+
+fn masked_subset(wanted: Option<u64>) -> Option<usize> {
+    let allowed = process_affinity_mask()? as u64;
+    let subset = wanted? & allowed;
+    (subset != 0 && subset != allowed).then_some(subset as usize)
+}
+
+fn fast_cores_mask() -> Option<usize> {
+    static FAST: OnceLock<Option<usize>> = OnceLock::new();
+    *FAST.get_or_init(|| masked_subset(better()))
+}
+
+fn slow_cores_mask() -> Option<usize> {
+    static SLOW: OnceLock<Option<usize>> = OnceLock::new();
+    *SLOW.get_or_init(|| masked_subset(slow_cores_raw()))
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
@@ -243,13 +281,18 @@ enum Mode {
     Fast,
     Title,
     Free,
+    /// Automatic mode when `LARP_CORES` is unset on hybrid CPUs with <= 4 P-cores:
+    /// critical frame/submit/copy-rec/relay threads stay on P-cores, maintenance
+    /// background threads offload to E-cores, and title threads run unbound across all cores.
+    Hybrid,
 }
 
 /// The mode, read when first asked ([`start`]).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
+        let env = std::env::var_os("LARP_CORES");
+        let mode = resolve_mode(env.as_deref(), fast_physical_cores(), slow_cores_raw().is_some());
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
@@ -267,14 +310,80 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     }
 }
 
+fn resolve_mode(value: Option<&std::ffi::OsStr>, fast_phys: Option<usize>, has_slow_cores: bool) -> Mode {
+    match value {
+        Some(v) => parse_mode(Some(v)),
+        None if fast_phys.is_some_and(|n| n <= 4) && has_slow_cores => Mode::Hybrid,
+        None => Mode::Fast,
+    }
+}
+
+fn disable_power_throttling() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling, SetProcessInformation,
+        };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY: plain Win32 process QoS call; `state` outlives the call.
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                std::mem::size_of_val(&state) as u32,
+            )
+        };
+        if ok != 0 {
+            tracing::info!("thread placement: disabled Windows EcoQoS execution-speed throttling");
+        } else {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: could not disable Windows execution-speed power throttling"
+            );
+        }
+    }
+}
+
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
-        larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(report);
+    disable_power_throttling();
+    match mode() {
+        Mode::Hybrid => {
+            let fast = fast_cores_mask();
+            let slow = slow_cores_mask();
+            if fast.is_some() {
+                larp_gpu::on_frame_thread(frame_thread);
+                #[cfg(feature = "diagnostics")]
+                larp_gpu::on_report(report);
+            }
+            if slow.is_some() {
+                larp_gpu::on_background_thread(background_thread);
+            }
+            if let (Some(fast), Some(slow)) = (fast, slow) {
+                tracing::info!(
+                    frame = listed(fast as u64),
+                    background = listed(slow as u64),
+                    "thread placement: hybrid <=4 P-core mode: frame/submit/copy-rec/relay threads pinned to P-cores; lander/reaper on E-cores; title threads unbound across all cores"
+                );
+            }
+        }
+        Mode::Fast => {
+            if bound_to().is_some() {
+                larp_gpu::on_frame_thread(frame_thread);
+                #[cfg(feature = "diagnostics")]
+                larp_gpu::on_report(report);
+            }
+        }
+        Mode::Title | Mode::Free => {}
     }
 }
 
@@ -287,14 +396,23 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
+fn frame_bound_to() -> Option<usize> {
+    match mode() {
+        Mode::Fast => bound_to(),
+        Mode::Hybrid => fast_cores_mask(),
+        Mode::Title | Mode::Free => None,
+    }
+}
+
+fn background_bound_to() -> Option<usize> {
+    if mode() == Mode::Hybrid { slow_cores_mask() } else { None }
+}
+
 fn chosen() -> Option<usize> {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-    let (mut allowed, mut system) = (0usize, 0usize);
-    if get(process, &mut allowed, &mut system) == 0 {
+    let Some(allowed) = process_affinity_mask() else {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
-    }
+    };
     let Some(better) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
@@ -323,18 +441,19 @@ fn chosen() -> Option<usize> {
 enum Side {
     Title,
     Layer,
+    Background,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Threads bound so far: the title's, the layer's frame threads, the layer's
+/// background threads; and binds the host refused.
+static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+/// Binds `thread` to `mask`, if any.
+fn bind_mask(thread: *mut c_void, mask: Option<usize>, side: Side) {
+    let Some(mask) = mask else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+        if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
                 "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
@@ -352,31 +471,38 @@ fn current_thread() -> *mut c_void {
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
-    bind(current_thread(), Side::Title);
+    bind_mask(current_thread(), bound_to(), Side::Title);
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    bind_mask(current_thread(), frame_bound_to(), Side::Layer);
+}
+
+/// Binds a low-priority maintenance thread of the layer's (`larp-land`,
+/// `larp-reaper`) onto E-cores on hybrid <=4 P-core CPUs.
+fn background_thread() {
+    bind_mask(current_thread(), background_bound_to(), Side::Background);
 }
 
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
+        "thread placement: bound so far: {} title threads, {} frame threads (P), {} background threads (E); \
          {} binds refused",
         now[0],
         now[1],
-        now[2]
+        now[2],
+        now[3]
     );
 }
 
@@ -402,7 +528,7 @@ pub extern "system" fn CreateThread(
     if thread.is_null() {
         return thread;
     }
-    bind(thread, Side::Title);
+    bind_mask(thread, bound_to(), Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
@@ -649,6 +775,33 @@ mod tests {
         let first = 0xffff;
         let fastest = 0x00ff;
         assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+    }
+
+    #[test]
+    fn hybrid_mode_activates_only_when_unset_on_four_or_fewer_p_cores_with_e_cores() {
+        assert_eq!(super::resolve_mode(None, Some(4), true), Mode::Hybrid);
+        assert_eq!(super::resolve_mode(None, Some(2), true), Mode::Hybrid);
+        assert_eq!(super::resolve_mode(None, Some(6), true), Mode::Fast);
+        assert_eq!(super::resolve_mode(None, Some(8), true), Mode::Fast);
+        assert_eq!(super::resolve_mode(None, Some(4), false), Mode::Fast);
+        assert_eq!(super::resolve_mode(None, None, true), Mode::Fast);
+        assert_eq!(super::resolve_mode(Some(OsStr::new("fast")), Some(4), true), Mode::Fast);
+        assert_eq!(super::resolve_mode(Some(OsStr::new("free")), Some(4), true), Mode::Free);
+        assert_eq!(super::resolve_mode(Some(OsStr::new("title")), Some(4), true), Mode::Title);
+    }
+
+    #[test]
+    fn slow_mask_extracts_non_fastest_efficiency_classes() {
+        // 4P SMT (0-7, class 1) + 4E (8-11, class 0)
+        let victus_layout = [
+            (1, 0x003), (1, 0x00C), (1, 0x030), (1, 0x0C0),
+            (0, 0x100), (0, 0x200), (0, 0x400), (0, 0x800),
+        ];
+        assert_eq!(super::slow_mask_from_classed_cores(&victus_layout), Some(0xF00));
+        // Homogeneous CPU (all class 0) -> None
+        let uniform = [(0, 0x003), (0, 0x00C), (0, 0x030), (0, 0x0C0)];
+        assert_eq!(super::slow_mask_from_classed_cores(&uniform), None);
+        assert_eq!(super::slow_mask_from_classed_cores(&[]), None);
     }
 
     #[test]

@@ -57,8 +57,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -241,7 +241,7 @@ struct Feed {
     /// current `queued` batch outside `FEED.lock()`. Detached together with
     /// `queued` in [`take_for_send`], which waits outside the lock until it
     /// reaches zero (`Acquire`) before returning the batch to `Host::submit`.
-    in_flight: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    in_flight: Option<Arc<BatchGate>>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -424,7 +424,7 @@ impl Feed {
         // Disabled while any unlocked producer is still copying into this batch
         // so a contained sync write can never race an async producer on the
         // same WC upload bytes.
-        let batch_busy = self.in_flight.as_ref().is_some_and(|c| c.load(Ordering::Acquire) > 0);
+        let batch_busy = self.in_flight.as_ref().is_some_and(|g| g.active.load(Ordering::Acquire) > 0);
         if !batch_busy
             && let Some(prev) = self.queued.last()
             && let Some(arena) = prev.arena
@@ -494,42 +494,71 @@ impl Feed {
         Ok(data)
     }
 
-    fn acquire_batch(&mut self) -> Arc<std::sync::atomic::AtomicUsize> {
-        let counter = self
-            .in_flight
-            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-        counter.fetch_add(1, Ordering::Relaxed);
-        Arc::clone(counter)
+    fn acquire_batch(&mut self) -> Arc<BatchGate> {
+        let gate = self.in_flight.get_or_insert_with(|| Arc::new(BatchGate::new()));
+        gate.active.fetch_add(1, Ordering::Relaxed);
+        Arc::clone(gate)
+    }
+}
+
+/// Coordinates unlocked producer WC copies against drain in [`wait_batch`].
+struct BatchGate {
+    active: AtomicUsize,
+    waiters: AtomicUsize,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl BatchGate {
+    const fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        }
     }
 }
 
 /// Ensures an unlocked WC copy reservation always issues a WC store fence and
-/// releases its batch's in-flight count on drop.
-struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+/// releases its batch's in-flight count on drop, waking a waiting drain if any.
+struct InFlightGuard(Arc<BatchGate>);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `_mm_sfence` orders WC stores from this thread before the
-        // Release store makes them visible to `take_for_send` / GPU submission.
+        // SeqCst release/decrement makes them visible to `take_for_send` / GPU submission.
         unsafe {
             core::arch::x86_64::_mm_sfence();
         }
-        self.0.fetch_sub(1, Ordering::Release);
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.waiters.load(Ordering::SeqCst) != 0 {
+            let _guard = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.cv.notify_all();
+        }
     }
 }
 
-/// Spins briefly then yields until all unlocked producers copying into `batch`
-/// have completed their WC stores and released their guards.
-fn wait_batch(batch: &std::sync::atomic::AtomicUsize) {
-    let mut spins = 0u32;
-    while batch.load(Ordering::Acquire) != 0 {
-        if spins < 256 {
-            spins += 1;
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
+/// Spins briefly then parks on a condvar until all unlocked producers copying
+/// into `batch` have completed their WC stores and released their guards.
+fn wait_batch(batch: &BatchGate) {
+    for _ in 0..128 {
+        if batch.active.load(Ordering::Acquire) == 0 {
+            return;
         }
+        std::hint::spin_loop();
+    }
+    struct WaiterGuard<'a>(&'a AtomicUsize);
+    impl Drop for WaiterGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    batch.waiters.fetch_add(1, Ordering::SeqCst);
+    let _waiter = WaiterGuard(&batch.waiters);
+    let mut guard = batch.lock.lock().unwrap_or_else(|e| e.into_inner());
+    while batch.active.load(Ordering::SeqCst) != 0 {
+        guard = batch.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -2626,11 +2655,11 @@ mod tests {
     fn detached_batch_wait_observes_all_unlocked_producer_writes() {
         use std::sync::atomic::AtomicUsize;
 
-        let batch = Arc::new(AtomicUsize::new(0));
+        let batch = Arc::new(BatchGate::new());
         let slots = Arc::new((0..8).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
         let mut handles = Vec::new();
         for i in 0..8 {
-            batch.fetch_add(1, Ordering::Relaxed);
+            batch.active.fetch_add(1, Ordering::Relaxed);
             let guard = InFlightGuard(Arc::clone(&batch));
             let slots = Arc::clone(&slots);
             handles.push(std::thread::spawn(move || {
@@ -2640,12 +2669,36 @@ mod tests {
             }));
         }
         wait_batch(&batch);
-        assert_eq!(batch.load(Ordering::Acquire), 0);
+        assert_eq!(batch.active.load(Ordering::Acquire), 0);
         for (i, slot) in slots.iter().enumerate() {
             assert_eq!(slot.load(Ordering::Relaxed), 0xA500 + i);
         }
         for h in handles {
             h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn batch_gate_wakes_blocked_drain_without_lost_wakeup() {
+        use std::sync::Barrier;
+        for _ in 0..64 {
+            let batch = Arc::new(BatchGate::new());
+            batch.active.store(1, Ordering::SeqCst);
+            let ready = Arc::new(Barrier::new(2));
+            let worker = {
+                let batch = Arc::clone(&batch);
+                let ready = Arc::clone(&ready);
+                std::thread::spawn(move || {
+                    let guard = InFlightGuard(batch);
+                    ready.wait();
+                    std::thread::yield_now();
+                    drop(guard);
+                })
+            };
+            ready.wait();
+            wait_batch(&batch);
+            assert_eq!(batch.active.load(Ordering::Acquire), 0);
+            worker.join().unwrap();
         }
     }
 }

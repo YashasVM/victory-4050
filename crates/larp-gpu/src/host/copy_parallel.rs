@@ -64,26 +64,30 @@ impl Worker {
         }));
         let _ = std::thread::Builder::new()
             .name(format!("larp-copy-rec-{index}"))
-            .spawn(move || loop {
-                let job = {
+            .spawn(move || {
+                super::frame_thread();
+                super::promote_frame_worker_priority();
+                loop {
+                    let job = {
+                        let mut st = worker.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.job.is_none() {
+                            st = worker.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        st.job.take().unwrap()
+                    };
+                    // SAFETY: the submit thread stays blocked in `JoinGuard` until
+                    // `st.result` is published below, keeping `host`, `copies`, and
+                    // `ops` valid and read-only for the entire call.
+                    let out = unsafe {
+                        let host = &*job.host;
+                        let copies = std::slice::from_raw_parts(job.copies_ptr, job.copies_len);
+                        let ops = std::slice::from_raw_parts(job.ops_ptr, job.ops_len);
+                        record_shard(host, copies, ops)
+                    };
                     let mut st = worker.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while st.job.is_none() {
-                        st = worker.wake.wait(st).unwrap_or_else(|e| e.into_inner());
-                    }
-                    st.job.take().unwrap()
-                };
-                // SAFETY: the submit thread stays blocked in `JoinGuard` until
-                // `st.result` is published below, keeping `host`, `copies`, and
-                // `ops` valid and read-only for the entire call.
-                let out = unsafe {
-                    let host = &*job.host;
-                    let copies = std::slice::from_raw_parts(job.copies_ptr, job.copies_len);
-                    let ops = std::slice::from_raw_parts(job.ops_ptr, job.ops_len);
-                    record_shard(host, copies, ops)
-                };
-                let mut st = worker.lock.lock().unwrap_or_else(|e| e.into_inner());
-                st.result = Some(out);
-                worker.done.notify_one();
+                    st.result = Some(out);
+                    worker.done.notify_one();
+                }
             });
         worker
     }
