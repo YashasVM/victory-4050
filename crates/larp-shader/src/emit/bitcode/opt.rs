@@ -12,6 +12,8 @@
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
 //!   and back, a join of one value) give their operand. Float arithmetic is
 //!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
+//!   A mask or shift can also prove that a buffer offset or descriptor
+//!   index is already below a clamp's limit.
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -645,6 +647,42 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// The operands of DXIL's unsigned minimum on 32-bit integers.
+    fn umin(&self, f: u32, args: &[V]) -> Option<(V, V)> {
+        let &[opcode, a, b] = args else { return None };
+        (self.int_k(opcode) == Some((32, 40)) && self.funcs[f as usize].name == "dx.op.binary.i32")
+            .then_some((a, b))
+    }
+
+    /// An unsigned upper bound for an i32, looking through a few operations.
+    /// Stop at phis and at the depth limit. Arithmetic that could wrap never
+    /// proves a tighter bound than the full range.
+    fn unsigned_max_i32(&self, v: V, depth: u8) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return k as u32;
+        }
+        let V::Inst(i) = v else { return u32::MAX };
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let bound = |v| self.unsigned_max_i32(v, depth - 1);
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => bound(*a).min(bound(*b)),
+            Op::Bin(Bin::Add, a, b) => bound(*a).saturating_add(bound(*b)),
+            Op::Bin(op @ (Bin::Shl | Bin::LShr), a, b) => {
+                let Some((32, shift @ 0..=31)) = self.int_k(*b) else { return u32::MAX };
+                if *op == Bin::Shl {
+                    u32::try_from(u64::from(bound(*a)) << shift).unwrap_or(u32::MAX)
+                } else {
+                    bound(*a) >> shift
+                }
+            }
+            Op::Select(_, a, b) => bound(*a).max(bound(*b)),
+            Op::Call(f, args) => self.umin(*f, args).map_or(u32::MAX, |(a, b)| bound(a).min(bound(b))),
+            _ => u32::MAX,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -676,6 +714,18 @@ impl Module {
                         _ => return None,
                     };
                     return Some(self.k(ty, bits, r));
+                }
+                // A left shift followed by the same logical right shift
+                // clears the high bits and can reuse an existing mask.
+                if let (Bin::LShr, V::Inst(left), Some(n)) = (op, a, kb)
+                    && n > 0 && n < u64::from(bits)
+                    && let Op::Bin(Bin::Shl, x, amount) = self.insts[left as usize].op
+                    && amount == b
+                {
+                    let low = self.k(ty, bits, all >> n);
+                    self.insts[i as usize].op = Op::Bin(Bin::And, x, low);
+                    *changed = true;
+                    return None;
                 }
                 match (op, ka, kb) {
                     (
@@ -742,6 +792,19 @@ impl Module {
                 }
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
+                }
+                // Descriptor lists use the top bit as a tag. Test it
+                // directly rather than shifting it into bit zero first.
+                if matches!(p, pred::EQ | pred::NE)
+                    && self.int_k(b) == Some((32, 0))
+                    && let V::Inst(shifted) = a
+                    && let Op::Bin(Bin::LShr, x, amount) = self.insts[shifted as usize].op
+                    && self.int_k(amount) == Some((32, 31))
+                {
+                    let sign = if p == pred::EQ { pred::SGE } else { pred::SLT };
+                    self.insts[i as usize].op = Op::Cmp(sign, x, b);
+                    *changed = true;
+                    return None;
                 }
                 // A bit widened and tested again is the bit.
                 if p == pred::NE
@@ -841,6 +904,20 @@ impl Module {
                     }
                     _ => None,
                 }
+            }
+            Op::Call(f, ref args) => {
+                let (a, b) = self.umin(f, args)?;
+                if let (Some((32, x)), Some((32, y))) = (self.int_k(a), self.int_k(b)) {
+                    return Some(if x <= y { a } else { b });
+                }
+                for (x, limit) in [(a, b), (b, a)] {
+                    if let Some((32, k)) = self.int_k(limit)
+                        && u64::from(self.unsigned_max_i32(x, 4)) <= k
+                    {
+                        return Some(x);
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -1457,6 +1534,51 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn folds_only_clamps_with_a_proven_unsigned_bound() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let input = m.undef(ty);
+        let args = m.func_ty(ty, vec![ty; 3]);
+        let binary = m.function("dx.op.binary.i32", args, Some(Attr::ReadNone), false);
+        let umin = m.i32(40);
+        let table_end = m.i32(0x001f_ffff);
+        let raw_end = m.i32(0x7fff_ffc0);
+        let two = m.i32(2);
+        let twelve = m.i32(12);
+        let slot = m.call(b, binary, vec![umin, input, table_end]);
+        let byte = m.bin(b, Bin::Shl, slot, two);
+        let could_wrap = m.bin(b, Bin::Shl, slot, twelve);
+        let unknown = m.bin(b, Bin::Add, byte, input);
+        for (offset, expected) in [(byte, Some(byte)), (could_wrap, None), (unknown, None)] {
+            let V::Inst(clamp) = m.call(b, binary, vec![umin, offset, raw_end]) else { unreachable!() };
+            assert_eq!(m.simplify(clamp, &mut false), expected);
+        }
+        let V::Inst(constant) = m.call(b, binary, vec![umin, raw_end, table_end]) else { unreachable!() };
+        assert_eq!(m.simplify(constant, &mut false), Some(table_end));
+    }
+
+    #[test]
+    fn folds_bit_masks_and_top_bit_tests() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let x = m.undef(ty);
+        let zero = m.i32(0);
+        let eight = m.i32(8);
+        let thirty_one = m.i32(31);
+        let l = m.bin(b, Bin::Shl, x, eight);
+        let V::Inst(low) = m.bin(b, Bin::LShr, l, eight) else { unreachable!() };
+        let sign = m.bin(b, Bin::LShr, x, thirty_one);
+        let V::Inst(test) = m.cmp(b, pred::NE, sign, zero) else { unreachable!() };
+        let low24 = m.i32(0x00ff_ffff);
+        assert_eq!(m.simplify(low, &mut false), None);
+        assert!(matches!(m.insts[low as usize].op, Op::Bin(Bin::And, a, mask) if a == x && mask == low24));
+        assert_eq!(m.simplify(test, &mut false), None);
+        assert!(matches!(m.insts[test as usize].op, Op::Cmp(pred::SLT, a, b) if a == x && b == zero));
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {
